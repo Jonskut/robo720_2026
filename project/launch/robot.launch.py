@@ -57,7 +57,11 @@ def generate_launch_description():
             " ",
             "camera:=true",
             " ",
-            "camera_fov:=1.396",
+            "camera_fov:=2.094",
+            " ",
+            "camera_image_width:=960",
+            " ",
+            "camera_image_height:=720",
             " ",
             "camera_xyz:='0 -0.12 0.09'",
             " ",
@@ -153,7 +157,7 @@ def generate_launch_description():
                 "camera_info_topic": "/camera/camera_info",
                 "dictionary": "DICT_4X4_50",
                 "marker_id": 0,
-                "marker_length_m": 0.1026,
+                "marker_length_m": 0.1071,
             }
         ],
     )

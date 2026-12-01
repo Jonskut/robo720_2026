@@ -86,16 +86,26 @@ Progress report (2026-12-01)
 - Visual servoing and box-obstacle repulsion code are available in that
   controller. Obstacle avoidance is currently disabled; scene and marker
   bridging cover the conveyor and head targets only.
-- Based on camera visibility feedback, the project uses an 80-degree camera
-  field of view, a lateral wrist-camera mount offset, an adjusted observation
-  yaw, and a 0.35 m hover offset. The whole tag stayed visible during a
-  12-second smoke test with 94 valid poses from 161 image samples. The conveyor
-  moves at a 0.05 m amplitude over a 24-second period. Pat descent/retreat
-  currently take 4/2 seconds.
-- An earlier, faster patting test produced an excessive force spike. With the
-  obstacle removed, a 30-second smoke test reached approach, waiting,
-  descending, contact, and retreat; the controller logged a 0.30 N peak during
-  its contact phase. This verifies one low-force contact-phase cycle, but
-  does not independently confirm physical contact or pat quality.
+- The launch camera mount, 120-degree field of view, and 960x720 resolution
+  are passed through Xacro; expansion verified the camera at `(0, -0.12, 0.09)`
+  relative to link 7, laterally clear of the force sensor. The hover offset is
+  0.40 m, matching exercise 5. A camera probe detected ArUco ID 0 in 427 of 483
+  frames (88.4%), with a 144 px median edge margin. The conveyor now moves at
+  0.02 m amplitude over 60 seconds. Pat descent/retreat take 4/2 seconds.
+- The scene now has one head, with marker ID 0 centered on the conveyor; the
+  second head and its TF/visualization entries were removed. The controller
+  holds its startup end-effector orientation during marker tracking instead
+  of deriving tool orientation from the marker frame.
+- Visual target updates are now filtered and slew-limited: base-frame marker
+  jumps over 0.08 m are ignored, target speed is capped at 0.15 m/s, and
+  detection older than 0.5 seconds during a pat phase returns the arm to the
+  last known hover position. The null-space solve is damped near singularities
+  and joint torque commands are capped at the FR3 effort limits.
+- Task-space tracking gains are now 4 rad/s with critical damping; the
+  force-admittance gains remain unchanged to preserve compliant contact.
+- A prior run aborted at 7.05 N during retreat. In the latest centered-scene
+  45-second smoke test, the controller completed three contact/retreat cycles,
+  logging a 0.30 N peak during contact. Physical contact and safe repeatability
+  remain unverified.
 - Do not add another arm command controller. Validate repeatable compliant
   contact before restoring the obstacle as the final feature.

@@ -133,7 +133,7 @@
         </visual>
       </link>
       <link name="head_0_link">
-        <pose relative_to="belt_link">0 -0.48 0.11 0 0 0</pose>
+        <pose relative_to="belt_link">0 0 0.11 0 0 0</pose>
         <inertial>
           <mass>0.3</mass>
           <inertia>
@@ -189,64 +189,6 @@
           </material>
         </visual>
       </link>
-      <link name="head_1_link">
-        <pose relative_to="belt_link">0 0.22 0.11 0 0 0</pose>
-        <inertial>
-          <mass>0.3</mass>
-          <inertia>
-            <ixx>0.000912</ixx>
-            <iyy>0.000912</iyy>
-            <izz>0.000844</izz>
-          </inertia>
-        </inertial>
-        <collision name="head_collision">
-          <geometry>
-            <cylinder>
-              <radius>0.075</radius>
-              <length>0.14</length>
-            </cylinder>
-          </geometry>
-          <surface>
-            <friction>
-              <ode>
-                <mu>1</mu>
-                <mu2>1</mu2>
-              </ode>
-            </friction>
-          </surface>
-        </collision>
-        <visual name="head_visual">
-          <geometry>
-            <cylinder>
-              <radius>0.075</radius>
-              <length>0.14</length>
-            </cylinder>
-          </geometry>
-          <material>
-            <ambient>0.72 0.48 0.34 1</ambient>
-            <diffuse>0.72 0.48 0.34 1</diffuse>
-          </material>
-        </visual>
-        <visual name="aruco_marker">
-          <pose>0 0 0.072 0 0 0</pose>
-          <geometry>
-            <plane>
-              <normal>0 0 1</normal>
-              <size>0.15 0.15</size>
-            </plane>
-          </geometry>
-          <material>
-            <diffuse>1 1 1 1</diffuse>
-            <specular>0.4 0.4 0.4 1</specular>
-            <pbr>
-              <metal>
-                <albedo_map>model://head_marker/materials/textures/aruco_0.png</albedo_map>
-              </metal>
-            </pbr>
-          </material>
-        </visual>
-      </link>
-
       <joint name="world_anchor" type="fixed">
         <parent>world</parent>
         <child>base_link</child>
@@ -257,10 +199,10 @@
         <axis>
           <xyz>0 1 0</xyz>
           <limit>
-            <lower>-0.35</lower>
-            <upper>0.35</upper>
+            <lower>-0.03</lower>
+            <upper>0.03</upper>
             <effort>1000</effort>
-            <velocity>0.5</velocity>
+            <velocity>0.02</velocity>
           </limit>
           <dynamics>
             <damping>10</damping>
@@ -270,10 +212,6 @@
       <joint name="head_0_mount" type="fixed">
         <parent>belt_link</parent>
         <child>head_0_link</child>
-      </joint>
-      <joint name="head_1_mount" type="fixed">
-        <parent>belt_link</parent>
-        <child>head_1_link</child>
       </joint>
       <plugin
         filename="ignition-gazebo-joint-position-controller-system"

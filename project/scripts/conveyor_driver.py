@@ -7,6 +7,9 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Float64
 
+CONVEYOR_AMPLITUDE_M = 0.02
+CONVEYOR_PERIOD_S = 60.0
+
 
 class ConveyorDriver(Node):
     def __init__(self):
@@ -21,7 +24,9 @@ class ConveyorDriver(Node):
 
     def publish_position(self):
         elapsed = time.monotonic() - self.started_at
-        position = 0.05 * math.sin(2.0 * math.pi * elapsed / 24.0)
+        position = CONVEYOR_AMPLITUDE_M * math.sin(
+            2.0 * math.pi * elapsed / CONVEYOR_PERIOD_S
+        )
         self.publisher.publish(Float64(data=position))
 
 

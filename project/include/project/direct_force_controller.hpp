@@ -135,8 +135,8 @@ class DirectForceController : public controller_interface::ControllerInterface {
         Eigen::Matrix<double, 6, 6> S_;
 
         double wn_dfc_ = 3.0;
-        double wn_ = 3.0;
-        double zeta_ = 0.8;
+        double wn_ = 4.0;
+        double zeta_ = 1.0;
 
         Vector6d xd_ddot_ = Vector6d::Zero();
         Vector6d x_dot_tilde_;
@@ -149,6 +149,8 @@ class DirectForceController : public controller_interface::ControllerInterface {
         std::atomic<bool> use_force_measurement_{true};
         std::atomic<bool> use_fake_wrench_{false};
         std::atomic<bool> marker_detected_{false};
+        std::atomic<std::uint64_t> marker_pose_generation_{0};
+        std::uint64_t marker_processed_generation_{0};
         rclcpp::Node::OnSetParametersCallbackHandle::SharedPtr parameter_callback_handle_;
 
         std::string camera_link_;
@@ -163,6 +165,9 @@ class DirectForceController : public controller_interface::ControllerInterface {
         double obstacle_repulsion_gain_{10.0};
         double max_obstacle_torque_{10.0};
         KDL::Frame last_marker_pose_;
+        KDL::Rotation visual_servo_orientation_;
+        KDL::Vector visual_servo_target_position_;
+        bool visual_servo_target_initialized_{false};
         bool has_last_marker_pose_{false};
         std::atomic<std::int64_t> marker_last_seen_ns_{0};
         PatPhase pat_phase_{PatPhase::SEARCHING};

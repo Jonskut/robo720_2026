@@ -66,12 +66,7 @@ class SceneTfBridge(Node):
             transform.child_frame_id: transform.transform
             for transform in message.transforms
         }
-        required = (
-            "conveyor",
-            "belt_link",
-            "head_0_link",
-            "head_1_link",
-        )
+        required = ("conveyor", "belt_link", "head_0_link")
         if any(frame not in poses for frame in required):
             return
 
@@ -80,7 +75,6 @@ class SceneTfBridge(Node):
             ("world", "conveyor", poses["conveyor"]),
             ("conveyor", "belt_link", poses["belt_link"]),
             ("belt_link", "head_0_link", poses["head_0_link"]),
-            ("belt_link", "head_1_link", poses["head_1_link"]),
         )
         transforms = []
         for parent, child, transform in relationships:
@@ -93,23 +87,13 @@ class SceneTfBridge(Node):
         self._tf_pub.publish(TFMessage(transforms=transforms))
 
         belt_pose = _compose(poses["conveyor"], poses["belt_link"])
-        head_poses = [
-            _compose(belt_pose, poses["head_0_link"]),
-            _compose(belt_pose, poses["head_1_link"]),
-        ]
+        head_pose = _compose(belt_pose, poses["head_0_link"])
         markers = MarkerArray(
             markers=[
                 self._marker(
                     0,
                     Marker.CYLINDER,
-                    head_poses[0],
-                    (0.15, 0.15, 0.14),
-                    (0.72, 0.48, 0.34),
-                ),
-                self._marker(
-                    1,
-                    Marker.CYLINDER,
-                    head_poses[1],
+                    head_pose,
                     (0.15, 0.15, 0.14),
                     (0.72, 0.48, 0.34),
                 ),

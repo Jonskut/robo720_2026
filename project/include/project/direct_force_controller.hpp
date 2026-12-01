@@ -170,6 +170,8 @@ class DirectForceController : public controller_interface::ControllerInterface {
         bool visual_servo_target_initialized_{false};
         bool has_last_marker_pose_{false};
         std::atomic<std::int64_t> marker_last_seen_ns_{0};
+        // elapsed_time_ at which the current continuous marker loss began; -1 if not lost
+        double marker_lost_start_{-1.0};
         PatPhase pat_phase_{PatPhase::SEARCHING};
         bool pat_force_abort_{false};
         double pat_phase_start_{0.0};

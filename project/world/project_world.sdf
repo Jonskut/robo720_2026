@@ -1,70 +1,25 @@
 <?xml version="1.0"?>
-
 <sdf version="1.9">
   <world name="project_world">
-    <plugin
-      filename="ignition-gazebo-physics-system"
-      name="ignition::gazebo::systems::Physics">
-    </plugin>
-    <plugin
-      filename="ignition-gazebo-user-commands-system"
-      name="ignition::gazebo::systems::UserCommands">
-    </plugin>
-    <plugin
-      filename="ignition-gazebo-scene-broadcaster-system"
-      name="ignition::gazebo::systems::SceneBroadcaster">
-    </plugin>
-    <plugin
-      filename="ignition-gazebo-sensors-system"
-      name="ignition::gazebo::systems::Sensors">
+    <physics name="default_physics" type="ode">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="ignition-gazebo-physics-system" name="ignition::gazebo::systems::Physics"/>
+    <plugin filename="ignition-gazebo-user-commands-system" name="ignition::gazebo::systems::UserCommands"/>
+    <plugin filename="ignition-gazebo-scene-broadcaster-system" name="ignition::gazebo::systems::SceneBroadcaster"/>
+    <plugin filename="ignition-gazebo-sensors-system" name="ignition::gazebo::systems::Sensors">
       <render_engine>ogre2</render_engine>
     </plugin>
-
-    <gui fullscreen="0">
-      <plugin filename="MinimalScene" name="3D View">
-        <gz-gui>
-          <title>3D View</title>
-          <property type="bool" key="showTitleBar">false</property>
-          <property type="string" key="state">docked</property>
-        </gz-gui>
-        <engine>ogre2</engine>
-        <scene>scene</scene>
-        <ambient_light>0.4 0.4 0.4</ambient_light>
-        <background_color>0.8 0.8 0.8</background_color>
-        <camera_pose>1.2 0.6 1.6 0.0 0.4 -2.0</camera_pose>
-      </plugin>
-      <plugin filename="GzSceneManager" name="Scene Manager">
-        <gz-gui>
-          <property key="resizable" type="bool">false</property>
-          <property key="width" type="double">5</property>
-          <property key="height" type="double">5</property>
-          <property key="state" type="string">floating</property>
-          <property key="showTitleBar" type="bool">false</property>
-        </gz-gui>
-      </plugin>
-      <plugin filename="WorldControl" name="World control">
-        <gz-gui>
-          <title>World control</title>
-          <property type="bool" key="showTitleBar">false</property>
-          <property type="bool" key="resizable">false</property>
-          <property type="double" key="height">72</property>
-          <property type="double" key="width">121</property>
-          <property type="double" key="z">1</property>
-          <property type="string" key="state">floating</property>
-        </gz-gui>
-        <play_pause>true</play_pause>
-        <step>true</step>
-        <start_paused>true</start_paused>
-        <use_event>true</use_event>
-      </plugin>
-      <plugin filename="ImageDisplay" name="Image Display">
-        <topic>/side_camera/image</topic>
-      </plugin>
-    </gui>
+    <plugin filename="ignition-gazebo-contact-system" name="ignition::gazebo::systems::Contact"/>
+    <plugin filename="ignition-gazebo-forcetorque-system" name="ignition::gazebo::systems::ForceTorque">
+      <sensor name="fr3_ft_sensor_joint"/>
+    </plugin>
 
     <light type="directional" name="sun">
-      <cast_shadows>true</cast_shadows>
       <pose>0 0 10 0 0 0</pose>
+      <cast_shadows>true</cast_shadows>
       <diffuse>0.8 0.8 0.8 1</diffuse>
       <specular>0.2 0.2 0.2 1</specular>
       <direction>-0.5 0.1 -0.9</direction>
@@ -75,12 +30,18 @@
       <link name="link">
         <collision name="collision">
           <geometry>
-            <plane><normal>0 0 1</normal><size>100 100</size></plane>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
           </geometry>
         </collision>
         <visual name="visual">
           <geometry>
-            <plane><normal>0 0 1</normal><size>100 100</size></plane>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
           </geometry>
           <material>
             <ambient>0.8 0.8 0.8 1</ambient>
@@ -90,84 +51,242 @@
       </link>
     </model>
 
-    <!-- Conveyor belt, long axis along Y (rotated 90 deg about Z) -->
-    <include>
-      <uri>model://conveyor</uri>
-      <name>conveyor</name>
-      <pose>0.5 0 0.95 0 0 1.5708</pose>
-    </include>
-
-    <!-- Head 1 on the conveyor, with an ArUco marker on top -->
-    <include>
-      <uri>model://head</uri>
-      <name>head1</name>
-      <pose>0.5 -0.25 1.0 0 0 0</pose>
-    </include>
-    <include>
-      <uri>model://aruco_marker_0_100mm</uri>
-      <name>marker1</name>
-      <pose>0.5 -0.25 1.23 0 0 0</pose>
-    </include>
-
-    <!-- Head 2 on the conveyor, with an ArUco marker on top -->
-    <include>
-      <uri>model://head</uri>
-      <name>head2</name>
-      <pose>0.5 0.25 1.0 0 0 0</pose>
-    </include>
-    <include>
-      <uri>model://aruco_marker_0_100mm</uri>
-      <name>marker2</name>
-      <pose>0.5 0.25 1.23 0 0 0</pose>
-    </include>
-
-    <!-- Side-mounted camera stays outside the arm's normal workspace. -->
-    <model name="side_camera">
-      <static>true</static>
-      <pose>0.5 1.2 2.3 0 0.728192 -1.5708</pose>
-      <link name="link">
-        <sensor name="camera" type="camera">
-          <always_on>true</always_on>
-          <update_rate>20</update_rate>
-          <topic>/side_camera/image</topic>
-          <camera>
-            <image>
-              <width>640</width>
-              <height>480</height>
-            </image>
-            <fov>1.4</fov>
-            <clip>
-              <near>0.05</near>
-              <far>6.0</far>
-            </clip>
-          </camera>
-        </sensor>
-      </link>
-    </model>
-
-    <!-- Big box obstacle on the conveyor that the arm must dodge -->
-    <model name="obstacle_big">
-      <static>true</static>
-      <pose>0.5 -0.65 1.4 0 0 0</pose>
-      <link name="link">
-        <visual name="link_visual">
+    <model name="conveyor">
+      <pose>0.72 0 0.8 0 0 0</pose>
+      <static>false</static>
+      <link name="base_link">
+        <inertial>
+          <mass>2</mass>
+          <inertia>
+            <ixx>0.5</ixx>
+            <ixy>0</ixy>
+            <ixz>0</ixz>
+            <iyy>0.5</iyy>
+            <iyz>0</iyz>
+            <izz>0.5</izz>
+          </inertia>
+        </inertial>
+        <visual name="support_left">
+          <pose>-0.15 0 -0.08 0 0 0</pose>
           <geometry>
             <box>
-              <size>0.5 0.5 0.8</size>
+              <size>0.04 1.8 0.16</size>
             </box>
           </geometry>
-          <material>
-            <diffuse>0.7 0.2 0.2 1</diffuse>
-          </material>
         </visual>
-        <collision name="link_collision">
+        <visual name="support_right">
+          <pose>0.15 0 -0.08 0 0 0</pose>
           <geometry>
             <box>
-              <size>0.5 0.5 0.8</size>
+              <size>0.04 1.8 0.16</size>
+            </box>
+          </geometry>
+        </visual>
+      </link>
+      <link name="belt_link">
+        <inertial>
+          <mass>6.06</mass>
+          <inertia>
+            <ixx>1.638</ixx>
+            <ixy>0</ixy>
+            <ixz>0</ixz>
+            <iyy>0.0602</iyy>
+            <iyz>0</iyz>
+            <izz>1.694</izz>
+          </inertia>
+        </inertial>
+        <collision name="belt_collision">
+          <geometry>
+            <box>
+              <size>0.34 1.8 0.06</size>
             </box>
           </geometry>
         </collision>
+        <visual name="belt_visual">
+          <geometry>
+            <box>
+              <size>0.34 1.8 0.06</size>
+            </box>
+          </geometry>
+          <material>
+            <ambient>0.12 0.16 0.2 1</ambient>
+            <diffuse>0.12 0.16 0.2 1</diffuse>
+          </material>
+        </visual>
+        <visual name="roller_left">
+          <pose>0 -0.87 0 0 1.5708 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.04</radius>
+              <length>0.34</length>
+            </cylinder>
+          </geometry>
+        </visual>
+        <visual name="roller_right">
+          <pose>0 0.87 0 0 1.5708 0</pose>
+          <geometry>
+            <cylinder>
+              <radius>0.04</radius>
+              <length>0.34</length>
+            </cylinder>
+          </geometry>
+        </visual>
       </link>
+      <link name="head_0_link">
+        <pose relative_to="belt_link">0 -0.48 0.11 0 0 0</pose>
+        <inertial>
+          <mass>0.3</mass>
+          <inertia>
+            <ixx>0.000912</ixx>
+            <iyy>0.000912</iyy>
+            <izz>0.000844</izz>
+          </inertia>
+        </inertial>
+        <collision name="head_collision">
+          <geometry>
+            <cylinder>
+              <radius>0.075</radius>
+              <length>0.14</length>
+            </cylinder>
+          </geometry>
+          <surface>
+            <friction>
+              <ode>
+                <mu>1</mu>
+                <mu2>1</mu2>
+              </ode>
+            </friction>
+          </surface>
+        </collision>
+        <visual name="head_visual">
+          <geometry>
+            <cylinder>
+              <radius>0.075</radius>
+              <length>0.14</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>0.72 0.48 0.34 1</ambient>
+            <diffuse>0.72 0.48 0.34 1</diffuse>
+          </material>
+        </visual>
+        <visual name="aruco_marker">
+          <pose>0 0 0.072 0 0 0</pose>
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>0.15 0.15</size>
+            </plane>
+          </geometry>
+          <material>
+            <diffuse>1 1 1 1</diffuse>
+            <specular>0.4 0.4 0.4 1</specular>
+            <pbr>
+              <metal>
+                <albedo_map>model://head_marker/materials/textures/aruco_0.png</albedo_map>
+              </metal>
+            </pbr>
+          </material>
+        </visual>
+      </link>
+      <link name="head_1_link">
+        <pose relative_to="belt_link">0 0.22 0.11 0 0 0</pose>
+        <inertial>
+          <mass>0.3</mass>
+          <inertia>
+            <ixx>0.000912</ixx>
+            <iyy>0.000912</iyy>
+            <izz>0.000844</izz>
+          </inertia>
+        </inertial>
+        <collision name="head_collision">
+          <geometry>
+            <cylinder>
+              <radius>0.075</radius>
+              <length>0.14</length>
+            </cylinder>
+          </geometry>
+          <surface>
+            <friction>
+              <ode>
+                <mu>1</mu>
+                <mu2>1</mu2>
+              </ode>
+            </friction>
+          </surface>
+        </collision>
+        <visual name="head_visual">
+          <geometry>
+            <cylinder>
+              <radius>0.075</radius>
+              <length>0.14</length>
+            </cylinder>
+          </geometry>
+          <material>
+            <ambient>0.72 0.48 0.34 1</ambient>
+            <diffuse>0.72 0.48 0.34 1</diffuse>
+          </material>
+        </visual>
+        <visual name="aruco_marker">
+          <pose>0 0 0.072 0 0 0</pose>
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>0.15 0.15</size>
+            </plane>
+          </geometry>
+          <material>
+            <diffuse>1 1 1 1</diffuse>
+            <specular>0.4 0.4 0.4 1</specular>
+            <pbr>
+              <metal>
+                <albedo_map>model://head_marker/materials/textures/aruco_0.png</albedo_map>
+              </metal>
+            </pbr>
+          </material>
+        </visual>
+      </link>
+
+      <joint name="world_anchor" type="fixed">
+        <parent>world</parent>
+        <child>base_link</child>
+      </joint>
+      <joint name="belt_slider" type="prismatic">
+        <parent>base_link</parent>
+        <child>belt_link</child>
+        <axis>
+          <xyz>0 1 0</xyz>
+          <limit>
+            <lower>-0.35</lower>
+            <upper>0.35</upper>
+            <effort>1000</effort>
+            <velocity>0.5</velocity>
+          </limit>
+          <dynamics>
+            <damping>10</damping>
+          </dynamics>
+        </axis>
+      </joint>
+      <joint name="head_0_mount" type="fixed">
+        <parent>belt_link</parent>
+        <child>head_0_link</child>
+      </joint>
+      <joint name="head_1_mount" type="fixed">
+        <parent>belt_link</parent>
+        <child>head_1_link</child>
+      </joint>
+      <plugin
+        filename="ignition-gazebo-joint-position-controller-system"
+        name="gz::sim::systems::JointPositionController">
+        <joint_name>belt_slider</joint_name>
+        <topic>/model/conveyor/joint/belt_slider/cmd_pos</topic>
+        <p_gain>100</p_gain>
+        <i_gain>0</i_gain>
+        <d_gain>10</d_gain>
+        <cmd_max>1000</cmd_max>
+        <cmd_min>-1000</cmd_min>
+      </plugin>
     </model>
+
   </world>
 </sdf>

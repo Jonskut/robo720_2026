@@ -1,0 +1,918 @@
+#include "project/direct_force_controller.hpp"
+#include "franka_kdl/robot_constants.hpp"
+#include "franka_kdl/solver.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cmath>
+#include <exception>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <rclcpp/rclcpp.hpp>
+#include <controller_interface/controller_interface.hpp>
+#include <urdf/model.h>
+#include <tf2_msgs/msg/tf_message.hpp>
+#include <geometry_msgs/msg/transform_stamped.hpp>
+
+#include <kdl/frames.hpp>
+#include <kdl/tree.hpp>
+#include <kdl_parser/kdl_parser.hpp>
+
+
+namespace project {
+
+
+controller_interface::return_type DirectForceController::update(
+  const rclcpp::Time& /*time*/,
+  const rclcpp::Duration& period) {
+    const auto phase_name = [](PatPhase phase) {
+        switch (phase) {
+            case PatPhase::SEARCHING: return "searching";
+            case PatPhase::APPROACHING: return "approaching";
+            case PatPhase::WAITING: return "waiting";
+            case PatPhase::DESCENDING: return "descending";
+            case PatPhase::CONTACT: return "contact";
+            case PatPhase::RETREATING: return "retreating";
+            case PatPhase::ABORTED: return "aborted";
+        }
+        return "unknown";
+    };
+
+    // Update joint states from hardware state interface
+    updateJointStates();
+
+    double dt = period.seconds();
+    elapsed_time_ = elapsed_time_ + dt;
+
+    // Save current state to KDL variables for solvers
+    for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
+        q_kdl_(i) = position_interface_vals_(i);
+        q_dot_kdl_(i) = velocity_interface_vals_(i);
+    }
+
+    // Current EE pose
+    solver_->computeFK(q_kdl_, x_kdl_);
+
+    // Read the goal pose and convert it into KDL Frame
+    xd_kdl_ = *rt_goal_pose_buffer_.readFromRT()->get();
+
+    if (visual_servo_enabled_ && marker_detected_.load()) {
+        for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
+            q_camera_(i) = q_kdl_(i);
+        }
+        if (camera_solver_->computeFK(q_camera_, T_base_camera_) < 0) {
+            RCLCPP_ERROR(get_node()->get_logger(), "Failed to compute camera forward kinematics");
+            return controller_interface::return_type::ERROR;
+        }
+
+        const auto& T_cam_marker = *rt_marker_pose_buffer_.readFromRT()->get();
+        last_marker_pose_ = T_base_camera_ * T_cam_marker;
+        has_last_marker_pose_ = true;
+    }
+
+    if (visual_servo_enabled_ && has_last_marker_pose_) {
+        double target_offset = marker_offset_z_;
+        if (patting_enabled_) {
+            constexpr double kSettleDuration = 0.25;
+            constexpr double kWaitDuration = 0.5;
+            constexpr double kDescendDuration = 4.0;
+            constexpr double kContactDuration = 0.5;
+            constexpr double kRetreatDuration = 2.0;
+            constexpr std::int64_t kMarkerTimeoutNs = 8000000000LL;
+
+            h_d_.setZero();
+            const auto steady_now = std::chrono::steady_clock::now().time_since_epoch();
+            const auto now_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(steady_now).count();
+            const auto last_seen_ns = marker_last_seen_ns_.load();
+            const bool marker_fresh =
+                last_seen_ns > 0 && now_ns - last_seen_ns < kMarkerTimeoutNs;
+
+            if (pat_phase_ == PatPhase::SEARCHING && marker_fresh) {
+                pat_phase_ = PatPhase::APPROACHING;
+                pat_phase_start_ = elapsed_time_;
+                pat_settled_time_ = 0.0;
+                RCLCPP_INFO(get_node()->get_logger(), "Pat cycle: approaching marker");
+            } else if (!marker_fresh) {
+                if (pat_phase_ == PatPhase::APPROACHING ||
+                    pat_phase_ == PatPhase::WAITING) {
+                    pat_phase_ = PatPhase::SEARCHING;
+                    pat_settled_time_ = 0.0;
+                } else if (pat_phase_ == PatPhase::DESCENDING ||
+                           pat_phase_ == PatPhase::CONTACT) {
+                    pat_phase_ = PatPhase::RETREATING;
+                    pat_phase_start_ = elapsed_time_;
+                    pat_retreat_start_offset_ = pat_current_offset_;
+                    RCLCPP_WARN(
+                        get_node()->get_logger(),
+                        "Marker lost during pat; retreating to hover");
+                }
+            }
+
+            switch (pat_phase_) {
+                case PatPhase::SEARCHING:
+                    target_offset = marker_offset_z_;
+                    break;
+                case PatPhase::APPROACHING: {
+                    target_offset = marker_offset_z_;
+                    const KDL::Vector overhead_position = last_marker_pose_.p +
+                        KDL::Vector(0.0, 0.0, marker_offset_z_);
+                    if ((overhead_position - x_kdl_.p).Norm() < 0.04) {
+                        pat_settled_time_ += dt;
+                    } else {
+                        pat_settled_time_ = 0.0;
+                    }
+                    if (pat_settled_time_ >= kSettleDuration) {
+                        pat_phase_ = PatPhase::WAITING;
+                        pat_phase_start_ = elapsed_time_;
+                        RCLCPP_INFO(get_node()->get_logger(), "Pat cycle: waiting above marker");
+                    }
+                    break;
+                }
+                case PatPhase::WAITING:
+                    target_offset = marker_offset_z_;
+                    if (elapsed_time_ - pat_phase_start_ >= kWaitDuration) {
+                        pat_phase_ = PatPhase::DESCENDING;
+                        pat_phase_start_ = elapsed_time_;
+                        RCLCPP_INFO(get_node()->get_logger(), "Pat cycle: descending");
+                    }
+                    break;
+                case PatPhase::DESCENDING: {
+                    const double progress = std::clamp(
+                        (elapsed_time_ - pat_phase_start_) / kDescendDuration, 0.0, 1.0);
+                    const double smooth_progress =
+                        progress * progress * (3.0 - 2.0 * progress);
+                    target_offset = marker_offset_z_ +
+                        (pat_contact_offset_ - marker_offset_z_) * smooth_progress;
+                    if (progress >= 1.0) {
+                        pat_phase_ = PatPhase::CONTACT;
+                        pat_phase_start_ = elapsed_time_;
+                        pat_contact_peak_force_ = 0.0;
+                        RCLCPP_INFO(get_node()->get_logger(), "Pat cycle: contact phase");
+                    }
+                    break;
+                }
+                case PatPhase::CONTACT:
+                    target_offset = pat_contact_offset_;
+                    h_d_(2) = pat_contact_force_;
+                    if (elapsed_time_ - pat_phase_start_ >= kContactDuration) {
+                        pat_phase_ = PatPhase::RETREATING;
+                        pat_phase_start_ = elapsed_time_;
+                        pat_retreat_start_offset_ = pat_contact_offset_;
+                        RCLCPP_INFO(
+                            get_node()->get_logger(),
+                            "Pat cycle: retreating after contact; peak measured force %.2f N",
+                            pat_contact_peak_force_);
+                    }
+                    break;
+                case PatPhase::RETREATING: {
+                    const double progress = std::clamp(
+                        (elapsed_time_ - pat_phase_start_) / kRetreatDuration, 0.0, 1.0);
+                    const double smooth_progress =
+                        progress * progress * (3.0 - 2.0 * progress);
+                    target_offset = pat_retreat_start_offset_ +
+                        (marker_offset_z_ - pat_retreat_start_offset_) * smooth_progress;
+                    if (progress >= 1.0) {
+                        pat_phase_ = pat_force_abort_ ? PatPhase::ABORTED :
+                            (marker_fresh ? PatPhase::WAITING : PatPhase::SEARCHING);
+                        pat_phase_start_ = elapsed_time_;
+                        RCLCPP_INFO(
+                            get_node()->get_logger(), "Pat cycle: %s",
+                            phase_name(pat_phase_));
+                    }
+                    break;
+                }
+                case PatPhase::ABORTED:
+                    target_offset = marker_offset_z_;
+                    break;
+            }
+            pat_current_offset_ = target_offset;
+        }
+        xd_kdl_ = KDL::Frame(
+            KDL::Rotation::RotX(M_PI) * last_marker_pose_.M,
+            last_marker_pose_.p + KDL::Vector(0.0, 0.0, target_offset));
+    } else if (patting_enabled_) {
+        h_d_.setZero();
+    }
+
+    if (use_force_measurement_.load()) {
+        // Read the force measurement
+        if (use_fake_wrench_.load()) {
+            h_e_ = *rt_fake_wrench_.readFromRT()->get();
+        }
+        else {
+            h_e_ = *rt_force_torque_.readFromRT()->get();
+        }
+
+        // Low-pass filter force measurement
+        h_e_ = h_e_old_ + 0.8 * (h_e_ - h_e_old_);
+        h_e_old_ = h_e_;
+        const Eigen::Vector3d sensor_force_vector = h_e_.head<3>();
+        const double sensor_force = sensor_force_vector.norm();
+
+        // Transform wrench from sensor frame to base frame using the Adjoint
+        KDL::Vector p = x_kdl_.p;
+        Eigen::Matrix<double, 3, 3> p_hat;
+        p_hat << 0, -p.z(), p.y(),
+                p.z(), 0, -p.x(),
+                -p.y(), p.x(), 0;
+        Eigen::Matrix<double, 3, 3> R;
+        R << x_kdl_.M.data[0], x_kdl_.M.data[1], x_kdl_.M.data[2],
+            x_kdl_.M.data[3], x_kdl_.M.data[4], x_kdl_.M.data[5],
+            x_kdl_.M.data[6], x_kdl_.M.data[7], x_kdl_.M.data[8];
+        Eigen::Matrix<double, 6, 6> Adj;
+        Adj.block<3,3>(0,0) = R;
+        Adj.block<3,3>(0,3).setZero();
+        Adj.block<3,3>(3,0) = p_hat * R;
+        Adj.block<3,3>(3,3) = R;
+
+        h_e_ = Adj * h_e_;
+        Kp_ = 1.0 * Md_ * (wn_ * wn_);
+        Kd_ = 1.0 * (2.0 * zeta_ * (Kp_ * Md_).cwiseSqrt());
+
+        const double measured_force = h_e_.head<3>().norm();
+        if (patting_enabled_ && pat_phase_ == PatPhase::CONTACT) {
+            pat_contact_peak_force_ = std::max(pat_contact_peak_force_, measured_force);
+        }
+        if (patting_enabled_ && !pat_force_abort_ &&
+            measured_force > pat_max_force_) {
+            const char* abort_phase = phase_name(pat_phase_);
+            pat_force_abort_ = true;
+            if (pat_phase_ != PatPhase::RETREATING) {
+                pat_phase_ = PatPhase::RETREATING;
+                pat_phase_start_ = elapsed_time_;
+                pat_retreat_start_offset_ = pat_current_offset_;
+            }
+            h_d_.setZero();
+            RCLCPP_ERROR(
+                get_node()->get_logger(),
+                "Pat aborted in %s: sensor force [%.2f, %.2f, %.2f] N "
+                "(%.2f N), base force [%.2f, %.2f, %.2f] N (%.2f N), "
+                "EE [%.3f, %.3f, %.3f] m, target [%.3f, %.3f, %.3f] m, "
+                "marker [%.3f, %.3f, %.3f] m; limit %.2f N; retreating",
+                abort_phase,
+                sensor_force_vector.x(), sensor_force_vector.y(), sensor_force_vector.z(),
+                sensor_force,
+                h_e_(0), h_e_(1), h_e_(2), measured_force,
+                x_kdl_.p.x(), x_kdl_.p.y(), x_kdl_.p.z(),
+                xd_kdl_.p.x(), xd_kdl_.p.y(), xd_kdl_.p.z(),
+                last_marker_pose_.p.x(), last_marker_pose_.p.y(), last_marker_pose_.p.z(),
+                pat_max_force_);
+        }
+
+        const Vector6d force_error = h_e_ - h_d_;
+        const Vector6d z_acceleration =
+            Mt_.ldlt().solve(force_error - KDt_ * z_dot_tilde_ - KPt_ * z_tilde_);
+        z_dot_tilde_ += z_acceleration * dt;
+        for (int i = 0; i < 6; ++i) {
+            z_dot_tilde_(i) = std::clamp(z_dot_tilde_(i), -0.1, 0.1);
+        }
+        z_tilde_ += z_dot_tilde_ * dt;
+
+        // Clamp the compliant offset so the reference cannot run away
+        const double z_limit = 0.05;  // 5 cm / 5 rad maximum offset from the goal
+        for (int i = 0; i < 6; ++i) {
+            z_tilde_(i) = std::clamp(z_tilde_(i), -z_limit, z_limit);
+            if (std::abs(z_tilde_(i)) == z_limit &&
+                z_tilde_(i) * z_dot_tilde_(i) > 0.0) {
+                z_dot_tilde_(i) = 0.0;
+            }
+        }
+        if (patting_enabled_ && pat_phase_ == PatPhase::RETREATING) {
+            const double recovery = std::exp(-dt / 0.4);
+            z_tilde_(2) *= recovery;
+            z_dot_tilde_(2) *= recovery;
+        } else if (patting_enabled_ && pat_phase_ == PatPhase::ABORTED) {
+            z_tilde_.setZero();
+            z_dot_tilde_.setZero();
+        }
+
+        Vector6d z_selected = S_ * z_tilde_;
+    
+        KDL::Twist z_twist(
+            KDL::Vector(
+                z_selected(0),
+                z_selected(1),
+                z_selected(2)),
+            KDL::Vector(
+                z_selected(3),
+                z_selected(4),
+                z_selected(5)));
+
+        Tg_ = KDL::addDelta(xd_kdl_,
+                            z_twist,
+                            1.0);
+
+        KDL::Twist x_error = KDL::diff(x_kdl_, Tg_);
+    
+        for(int i = 0; i < 6; ++i)
+        {
+            x_tilde_(i) = x_error(i);
+        }
+    }
+    else {
+        // Error in task space
+        xe_kdl_ = KDL::diff(x_kdl_, xd_kdl_);
+        for (int i = 0; i < 6; ++i) {
+            x_tilde_(i) = xe_kdl_(i);
+        }
+    }
+
+    // Get dynamics parameters and Jacobian
+    solver_->compute_dyn_params(q_kdl_, q_dot_kdl_, M_kdl_, G_kdl_, C_kdl_);
+    solver_->compute_jac(q_kdl_, J_kdl_);
+    solver_->compute_jac_dot(q_kdl_, q_dot_kdl_, J_dot_kdl_);
+
+    // Copy data to Eigen variables for matrix computations
+    M_ = M_kdl_.data;
+    G_ = G_kdl_.data;
+    C_ = C_kdl_.data;
+    J_ = J_kdl_.data;
+    J_dot_ = J_dot_kdl_.data;
+    q_ = q_kdl_.data;
+    q_dot_ = q_dot_kdl_.data;
+
+    // Jacobian pseudo-inverse
+    solver_->get_damped_pseudo_inverse(J_, J_pinv_);
+
+    // Null space stabilizing torque
+    // 7DOF manipulator is redundant so some of the joints might move even
+    // when the end effector is in the goal pose. tau_null prohibits this
+    // without affecting the pose tracking
+    Eigen::MatrixXd M_inv = M_.inverse();
+    Eigen::MatrixXd Lambda_inv = J_ * M_inv * J_.transpose();
+    Eigen::MatrixXd J_bar = M_inv * J_.transpose() * Lambda_inv.inverse();
+    Eigen::MatrixXd N = Eigen::MatrixXd::Identity(NUM_JOINTS, NUM_JOINTS) - J_.transpose() * J_bar.transpose();
+    tau_null_ = N.transpose() * (-0.75 * q_dot_);
+
+    // Compute torque command
+    /**
+     * TODO: compute tau_pos_ with inverse dynamics controller
+     */
+    x_dot_ = J_ * q_dot_;
+    x_dot_tilde_ = -x_dot_;
+
+    solver_->get_damped_pseudo_inverse(J_, J_pinv_);
+
+    u_ = J_pinv_ * Md_.inverse() *
+        (Md_ * xd_ddot_
+        + Kd_ * x_dot_tilde_
+        + Kp_ * x_tilde_
+        - Md_ * (J_dot_ * q_dot_));
+
+    tau_pos_ = M_ * u_ + C_ + G_;
+
+    tau_ = tau_pos_ + tau_null_;
+    if (obstacle_avoidance_enabled_) {
+        Vector7d obstacle_torque;
+        if (!compute_obstacle_repulsion(obstacle_torque)) {
+            return controller_interface::return_type::ERROR;
+        }
+        tau_ += obstacle_torque;
+    }
+
+    // Send torque commands to the hardware command interface
+    for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
+        command_interfaces_[i].set_value(tau_(i));
+    }
+
+    return controller_interface::return_type::OK;
+}
+
+CallbackReturn DirectForceController::on_init() {
+    // Get parameters from franka_controllers.yaml
+    try {
+        joint_names_ = auto_declare<std::vector<std::string>>("joints", joint_names_);
+        command_interface_types_ = auto_declare<std::vector<std::string>>(
+            "command_interfaces", command_interface_types_);
+        state_interface_types_ = auto_declare<std::vector<std::string>>(
+            "state_interfaces", state_interface_types_);
+
+        root_link_ = auto_declare<std::string>("root_link", root_link_);
+        tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
+        camera_link_ = auto_declare<std::string>("camera_link", "fr3_camera_link_optical");
+        visual_servo_enabled_ = auto_declare<bool>("visual_servo_enabled", false);
+        obstacle_avoidance_enabled_ = auto_declare<bool>("obstacle_avoidance_enabled", false);
+        patting_enabled_ = auto_declare<bool>("patting_enabled", false);
+        marker_offset_z_ = auto_declare<double>("marker_offset_z", 0.4);
+        pat_contact_offset_ = auto_declare<double>("pat_contact_offset", 0.11);
+        pat_contact_force_ = auto_declare<double>("pat_contact_force", 3.0);
+        pat_max_force_ = auto_declare<double>("pat_max_force", 6.0);
+        obstacle_influence_distance_ =
+            auto_declare<double>("obstacle_influence_distance", 0.25);
+        obstacle_repulsion_gain_ = auto_declare<double>("obstacle_repulsion_gain", 10.0);
+        max_obstacle_torque_ = auto_declare<double>("max_obstacle_torque", 10.0);
+
+        if (!std::isfinite(marker_offset_z_) || marker_offset_z_ <= 0.0 ||
+            !std::isfinite(pat_contact_offset_) || pat_contact_offset_ <= 0.0 ||
+            pat_contact_offset_ >= marker_offset_z_ ||
+            !std::isfinite(pat_contact_force_) || pat_contact_force_ <= 0.0 ||
+            !std::isfinite(pat_max_force_) || pat_max_force_ <= pat_contact_force_ ||
+            !std::isfinite(obstacle_influence_distance_) ||
+            obstacle_influence_distance_ <= 0.0 ||
+            !std::isfinite(obstacle_repulsion_gain_) || obstacle_repulsion_gain_ < 0.0 ||
+            !std::isfinite(max_obstacle_torque_) || max_obstacle_torque_ <= 0.0) {
+            RCLCPP_ERROR(get_node()->get_logger(), "Invalid visual servo or obstacle parameters");
+            return CallbackReturn::ERROR;
+        }
+        if (patting_enabled_ &&
+            (!visual_servo_enabled_ || marker_offset_z_ <= pat_contact_offset_)) {
+            RCLCPP_ERROR(
+                get_node()->get_logger(),
+                "Patting requires visual servoing and a hover offset above the contact offset");
+            return CallbackReturn::ERROR;
+        }
+    } 
+    catch (const std::exception& e) {
+        fprintf(stderr, "Exception thrown during init stage (on_init) with message: %s \n", e.what());
+        return CallbackReturn::ERROR;
+    }
+
+    RCLCPP_INFO(get_node()->get_logger(), "Robot initialization done.");
+    return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn DirectForceController::on_configure(
+  const rclcpp_lifecycle::State& /*previous_state*/) {
+    RCLCPP_INFO(get_node()->get_logger(), "Robot configuration started");
+
+    // Get the robot description parameter (effort_fr3_arm.urdf.xacro parsed into one URDF as a string)
+    // Due to AsyncParametersClient, this has to be in on_configure() method.
+    auto parameters_client =
+        std::make_shared<rclcpp::AsyncParametersClient>(get_node(), "/robot_state_publisher");
+    parameters_client->wait_for_service();
+    auto future = parameters_client->get_parameters({"robot_description"});
+    auto result = future.get();
+
+    // Check if robot description was retrieved succesfully
+    if (!result.empty()) {
+        robot_description_ = result[0].value_to_string();
+    }
+    else {
+        RCLCPP_ERROR(get_node()->get_logger(), "Failed to get robot_description parameter.");
+        return CallbackReturn::ERROR;
+    }
+
+    // Parse URDF string into URDF object
+    urdf::Model urdf;
+    if (!urdf.initString(robot_description_)) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Failed to parse urdf file");
+        return CallbackReturn::ERROR;
+    }
+    else {
+        RCLCPP_INFO(get_node()->get_logger(), "Found robot_description");
+    }
+
+    // Construct a KDL tree object from the URDF
+    if (!kdl_parser::treeFromUrdfModel(urdf, tree_)) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Failed to construct a KDL tree.");
+        return CallbackReturn::ERROR;
+    }
+    else {
+        RCLCPP_INFO(get_node()->get_logger(), "Constructed a KDL tree.");
+    }
+
+    // Get the KDL chain from KDL tree (for KDL Solver objects)
+    if (!tree_.getChain(root_link_, tip_link_, chain_)) {
+        kdl_chain_error_print();
+
+        return CallbackReturn::ERROR;
+    }
+    else {
+        kdl_chain_success_print();
+    }
+
+    // Create a Solver instance
+    solver_.reset(new Solver(chain_));
+
+    if (visual_servo_enabled_) {
+        if (!tree_.getChain(root_link_, camera_link_, camera_chain_)) {
+            RCLCPP_ERROR(
+                get_node()->get_logger(), "Failed to get camera chain from '%s' to '%s'",
+                root_link_.c_str(), camera_link_.c_str());
+            return CallbackReturn::ERROR;
+        }
+        if (camera_chain_.getNrOfJoints() != NUM_JOINTS) {
+            RCLCPP_ERROR(
+                get_node()->get_logger(), "Camera chain must contain the seven arm joints");
+            return CallbackReturn::ERROR;
+        }
+        camera_solver_.reset(new Solver(camera_chain_));
+        marker_pose_subscriber_ =
+            get_node()->create_subscription<std_msgs::msg::Float64MultiArray>(
+            "/marker_pose", rclcpp::SystemDefaultsQoS(),
+            std::bind(&DirectForceController::marker_pose_callback, this, std::placeholders::_1));
+    }
+
+    rt_obstacles_.writeFromNonRT(
+        std::make_shared<std::vector<BoxObstacle>>());
+    if (obstacle_avoidance_enabled_) {
+        obstacle_marker_subscriber_ =
+            get_node()->create_subscription<visualization_msgs::msg::MarkerArray>(
+            "/markers", rclcpp::SystemDefaultsQoS(),
+            std::bind(
+                &DirectForceController::obstacle_marker_callback,
+                this, std::placeholders::_1));
+    }
+
+    // Create a subscription for the joint command
+    goal_pose_subscriber_ = get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
+        "goal_pose", rclcpp::SystemDefaultsQoS(), std::bind(&DirectForceController::goal_pose_callback,
+        this, std::placeholders::_1));
+
+    force_torque_subscriber_ = get_node()->create_subscription<geometry_msgs::msg::WrenchStamped>(
+        "sensor_joint/force_torque", rclcpp::SystemDefaultsQoS(),
+        std::bind(&DirectForceController::force_torque_callback, this, std::placeholders::_1));
+
+    // Parameter callback for using force measurement
+    parameter_callback_handle_ = get_node()->add_on_set_parameters_callback(
+        [this](const std::vector<rclcpp::Parameter>& parameters) {
+        rcl_interfaces::msg::SetParametersResult result;
+        result.successful = true;
+
+        for (const auto& param : parameters) {
+        if (param.get_name() == "use_force_measurement") {
+            use_force_measurement_.store(param.as_bool());
+            RCLCPP_INFO(get_node()->get_logger(), "use_force_measurement set to %s",
+                        param.as_bool() ? "true" : "false");
+        }
+        }
+        return result;
+    });
+
+    RCLCPP_INFO(get_node()->get_logger(), "Robot configuration done.");
+    return CallbackReturn::SUCCESS;
+}
+
+controller_interface::InterfaceConfiguration
+DirectForceController::command_interface_configuration() const {
+    controller_interface::InterfaceConfiguration config;
+    config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+
+    for (const auto & jname : joint_names_) {
+        for (const auto & interface_type : command_interface_types_) {
+            config.names.push_back(jname + "/" + interface_type);
+        }
+    }
+    return config;
+}
+
+controller_interface::InterfaceConfiguration
+DirectForceController::state_interface_configuration() const {
+    controller_interface::InterfaceConfiguration config;
+    config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
+
+    for (const auto & jname : joint_names_) {
+        for (const auto & interface_type : state_interface_types_) {
+            config.names.push_back(jname + "/" + interface_type);
+        }
+    }
+    return config;
+}
+
+CallbackReturn DirectForceController::on_activate(
+  const rclcpp_lifecycle::State& /*previous_state*/) {
+    updateJointStates();
+    elapsed_time_ = 0.0;
+
+    M_kdl_.resize(NUM_JOINTS);
+    G_kdl_.resize(NUM_JOINTS);
+    C_kdl_.resize(NUM_JOINTS);
+    J_kdl_.resize(NUM_JOINTS);
+    J_dot_kdl_.resize(NUM_JOINTS);
+    q_kdl_.resize(NUM_JOINTS);
+    q_dot_kdl_.resize(NUM_JOINTS);
+    for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
+        q_kdl_(i) = position_interface_vals_(i);
+    }
+    if (solver_->computeFK(q_kdl_, x_kdl_) < 0) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Failed to compute initial end-effector pose");
+        return CallbackReturn::ERROR;
+    }
+    if (visual_servo_enabled_) {
+        q_camera_.resize(NUM_JOINTS);
+        rt_marker_pose_buffer_.writeFromNonRT(
+            std::make_shared<KDL::Frame>(KDL::Frame::Identity()));
+        marker_detected_.store(false);
+        marker_last_seen_ns_.store(0);
+        last_marker_pose_ = KDL::Frame::Identity();
+        has_last_marker_pose_ = false;
+        pat_phase_ = PatPhase::SEARCHING;
+        pat_force_abort_ = false;
+        pat_phase_start_ = 0.0;
+        pat_settled_time_ = 0.0;
+        pat_contact_peak_force_ = 0.0;
+        pat_current_offset_ = marker_offset_z_;
+        pat_retreat_start_offset_ = marker_offset_z_;
+    }
+
+    Mt_.setIdentity();
+    Mt_ *= 2.0;
+
+    Md_.setIdentity();
+    Md_ *= 1.0;
+
+    KPt_.setIdentity();
+    KPt_ *= (wn_dfc_ * wn_dfc_);   // task-space stiffness (~100 * I)
+
+    KDt_.setIdentity();
+    KDt_ = 2.0 * 0.8 * (KPt_ * Mt_).cwiseSqrt();  // critical damping (~32 * I)
+
+    S_.setZero();
+    S_(2,2) = 1.0;
+
+    h_d_(2) = patting_enabled_ ? 0.0 : 5.0;
+
+    z_tilde_.setZero();
+    z_dot_tilde_.setZero();
+
+    // Initialize realtime buffer
+    auto xd = std::make_shared<KDL::Frame>(x_kdl_);
+    rt_goal_pose_buffer_.writeFromNonRT(xd);
+
+    Vector6d h_e = Vector6d::Zero();
+    auto h_e_ptr = std::make_shared<Vector6d>(h_e);
+    rt_force_torque_.writeFromNonRT(h_e_ptr);
+    h_e_old_ = Vector6d::Zero();
+
+    return CallbackReturn::SUCCESS;
+}
+
+void DirectForceController::updateJointStates() {
+    // Pre-check array size to avoid bounds checking in loop
+    if (state_interfaces_.size() != state_interface_types_.size() * NUM_JOINTS) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Invalid number of state interfaces");
+        return;
+    }
+
+    // Get the current joint positions
+    auto* interfaces = state_interfaces_.data();
+    for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
+        // Access interfaces directly with pointer arithmetic
+        const auto& position_interface = interfaces[2*i];
+        const auto& velocity_interface = interfaces[2*i + 1];
+
+        // Interface name comparison
+        const auto& pos_name = position_interface.get_interface_name();
+        if (pos_name != "position") {
+            RCLCPP_ERROR(get_node()->get_logger(), "Expected position interface, but got %s",
+                         pos_name.c_str());
+            return;
+        }
+        const auto& vel_name = velocity_interface.get_interface_name();
+        if (vel_name != "velocity") {
+            RCLCPP_ERROR(get_node()->get_logger(), "Expected velocity interface, but got %s",
+                         vel_name.c_str());
+            return;
+        }
+        
+        // Direct value assignment
+        position_interface_vals_(i) = position_interface.get_value();
+        velocity_interface_vals_(i) = velocity_interface.get_value();
+    }
+}
+
+// Goal pose subscriber callback
+void DirectForceController::goal_pose_callback(const std::shared_ptr<geometry_msgs::msg::PoseStamped> msg) {
+    auto xd = std::make_shared<KDL::Frame>();
+
+    xd->p = KDL::Vector(msg->pose.position.x, msg->pose.position.y, msg->pose.position.z);
+    xd->M = KDL::Rotation::Quaternion(
+        msg->pose.orientation.x, msg->pose.orientation.y, msg->pose.orientation.z, msg->pose.orientation.w);
+
+    rt_goal_pose_buffer_.writeFromNonRT(xd);
+}
+
+// Force torque subscriber callback
+void DirectForceController::force_torque_callback(const std::shared_ptr<geometry_msgs::msg::WrenchStamped> msg) {
+    Vector6d h_e(msg->wrench.force.x, msg->wrench.force.y, msg->wrench.force.z,
+                 msg->wrench.torque.x, msg->wrench.torque.y, msg->wrench.torque.z);
+    auto h_e_ptr = std::make_shared<Vector6d>(h_e);
+    rt_force_torque_.writeFromNonRT(h_e_ptr);
+}
+
+void DirectForceController::marker_pose_callback(
+    const std::shared_ptr<std_msgs::msg::Float64MultiArray> msg) {
+    if (msg->data.empty()) {
+        marker_detected_.store(false);
+        return;
+    }
+    if (msg->data.size() != 12 ||
+        !std::all_of(msg->data.begin(), msg->data.end(), [](double value) {
+            return std::isfinite(value);
+        })) {
+        marker_detected_.store(false);
+        RCLCPP_WARN(get_node()->get_logger(), "Ignoring malformed ArUco marker pose");
+        return;
+    }
+
+    auto T_cam_marker = std::make_shared<KDL::Frame>();
+    T_cam_marker->M = KDL::Rotation(
+        msg->data[0], msg->data[1], msg->data[2],
+        msg->data[3], msg->data[4], msg->data[5],
+        msg->data[6], msg->data[7], msg->data[8]);
+    T_cam_marker->p = KDL::Vector(msg->data[9], msg->data[10], msg->data[11]);
+    rt_marker_pose_buffer_.writeFromNonRT(T_cam_marker);
+    const auto steady_now = std::chrono::steady_clock::now().time_since_epoch();
+    marker_last_seen_ns_.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(steady_now).count());
+
+    if (!marker_detected_.exchange(true)) {
+        RCLCPP_INFO(get_node()->get_logger(), "ArUco marker acquired; tracking above target");
+    }
+}
+
+void DirectForceController::obstacle_marker_callback(
+    const std::shared_ptr<visualization_msgs::msg::MarkerArray> msg) {
+    auto obstacles = std::make_shared<std::vector<BoxObstacle>>();
+    for (const auto& marker : msg->markers) {
+        if (marker.ns != "project_scene" ||
+            marker.type != visualization_msgs::msg::Marker::CUBE ||
+            marker.id != 2 ||
+            marker.action != visualization_msgs::msg::Marker::ADD ||
+            (marker.header.frame_id != "world" && marker.header.frame_id != root_link_)) {
+            continue;
+        }
+
+        const auto& pose = marker.pose;
+        const auto& scale = marker.scale;
+        const double quaternion_norm = std::sqrt(
+            pose.orientation.x * pose.orientation.x +
+            pose.orientation.y * pose.orientation.y +
+            pose.orientation.z * pose.orientation.z +
+            pose.orientation.w * pose.orientation.w);
+        if (!std::isfinite(pose.position.x) || !std::isfinite(pose.position.y) ||
+            !std::isfinite(pose.position.z) || !std::isfinite(scale.x) ||
+            !std::isfinite(scale.y) || !std::isfinite(scale.z) ||
+            scale.x <= 0.0 || scale.y <= 0.0 || scale.z <= 0.0 ||
+            !std::isfinite(quaternion_norm) || quaternion_norm < 1e-9) {
+            RCLCPP_WARN(get_node()->get_logger(), "Ignoring malformed obstacle marker");
+            continue;
+        }
+
+        BoxObstacle obstacle;
+        obstacle.center = KDL::Vector(
+            pose.position.x, pose.position.y, pose.position.z);
+        obstacle.half_size = KDL::Vector(scale.x * 0.5, scale.y * 0.5, scale.z * 0.5);
+        obstacle.orientation = KDL::Rotation::Quaternion(
+            pose.orientation.x / quaternion_norm,
+            pose.orientation.y / quaternion_norm,
+            pose.orientation.z / quaternion_norm,
+            pose.orientation.w / quaternion_norm);
+        obstacles->push_back(obstacle);
+    }
+    rt_obstacles_.writeFromNonRT(obstacles);
+}
+
+bool DirectForceController::compute_obstacle_repulsion(Vector7d& torque) {
+    torque.setZero();
+    const auto* obstacle_buffer = rt_obstacles_.readFromRT();
+    if (obstacle_buffer == nullptr || !*obstacle_buffer) {
+        return true;
+    }
+
+    for (const auto& obstacle : **obstacle_buffer) {
+        const KDL::Rotation world_to_obstacle = obstacle.orientation.Inverse();
+        const KDL::Vector half_size(
+            obstacle.half_size.x() + 0.06,
+            obstacle.half_size.y() + 0.06,
+            obstacle.half_size.z() + 0.06);
+        KDL::Vector segment_start = KDL::Vector::Zero();
+        for (unsigned int segment = 0; segment < chain_.getNrOfSegments(); ++segment) {
+            KDL::Frame segment_pose;
+            if (solver_->computeFK(q_kdl_, segment_pose, static_cast<int>(segment)) < 0) {
+                RCLCPP_ERROR(get_node()->get_logger(), "Failed obstacle-avoidance FK");
+                return false;
+            }
+
+            KDL::Vector segment_end = segment_pose.p;
+            if (segment + 1 == chain_.getNrOfSegments()) {
+                segment_end += segment_pose.M * KDL::Vector(0.0, 0.0, 0.09);
+            }
+            double closest_distance = std::numeric_limits<double>::infinity();
+            KDL::Vector closest_point;
+            KDL::Vector closest_delta_local;
+            for (int sample = 0; sample <= 8; ++sample) {
+                const double t = static_cast<double>(sample) / 8.0;
+                const KDL::Vector point_world =
+                    segment_start + (segment_end - segment_start) * t;
+                const KDL::Vector point_local =
+                    world_to_obstacle * (point_world - obstacle.center);
+                const KDL::Vector nearest_local(
+                    std::clamp(point_local.x(), -half_size.x(), half_size.x()),
+                    std::clamp(point_local.y(), -half_size.y(), half_size.y()),
+                    std::clamp(point_local.z(), -half_size.z(), half_size.z()));
+                KDL::Vector delta_local = point_local - nearest_local;
+                double distance = delta_local.Norm();
+
+                if (distance < 1e-6) {
+                    const double margins[] = {
+                        half_size.x() - std::abs(point_local.x()),
+                        half_size.y() - std::abs(point_local.y()),
+                        half_size.z() - std::abs(point_local.z())};
+                    const auto nearest_face = std::min_element(margins, margins + 3);
+                    const int axis = static_cast<int>(std::distance(margins, nearest_face));
+                    const double coordinates[] = {
+                        point_local.x(), point_local.y(), point_local.z()};
+                    const double sign = coordinates[axis] < 0.0 ? -1.0 : 1.0;
+                    const double escape_distance = std::max(*nearest_face, 0.01);
+                    delta_local = KDL::Vector(
+                        axis == 0 ? sign * escape_distance : 0.0,
+                        axis == 1 ? sign * escape_distance : 0.0,
+                        axis == 2 ? sign * escape_distance : 0.0);
+                    distance = delta_local.Norm();
+                }
+
+                if (distance < closest_distance) {
+                    closest_distance = distance;
+                    closest_point = point_world;
+                    closest_delta_local = delta_local;
+                }
+            }
+
+            segment_start = segment_end;
+            if (closest_distance >= obstacle_influence_distance_) {
+                continue;
+            }
+            const double force_magnitude = obstacle_repulsion_gain_ *
+                (obstacle_influence_distance_ - closest_distance) /
+                obstacle_influence_distance_;
+            const KDL::Vector force_kdl = obstacle.orientation *
+                (closest_delta_local * (force_magnitude / closest_distance));
+            const Eigen::Vector3d force(force_kdl.x(), force_kdl.y(), force_kdl.z());
+
+            KDL::Jacobian jacobian(NUM_JOINTS);
+            if (solver_->compute_jac(
+                    q_kdl_, jacobian, static_cast<int>(segment)) < 0) {
+                RCLCPP_ERROR(get_node()->get_logger(), "Failed obstacle-avoidance Jacobian");
+                return false;
+            }
+            const KDL::Vector offset = closest_point - segment_pose.p;
+            Eigen::Matrix3d offset_skew;
+            offset_skew << 0.0, -offset.z(), offset.y(),
+                offset.z(), 0.0, -offset.x(),
+                -offset.y(), offset.x(), 0.0;
+            const Eigen::Matrix<double, 3, NUM_JOINTS> point_jacobian =
+                jacobian.data.topRows(3) -
+                offset_skew * jacobian.data.bottomRows(3);
+            torque += point_jacobian.transpose() * force;
+        }
+    }
+
+    for (std::size_t joint = 0; joint < NUM_JOINTS; ++joint) {
+        torque(joint) = std::clamp(
+            torque(joint), -max_obstacle_torque_, max_obstacle_torque_);
+    }
+    return true;
+}
+
+// Debug print functions to reduce clutter in controller code
+void DirectForceController::kdl_chain_error_print() {
+    RCLCPP_ERROR_STREAM(get_node()->get_logger(), "Failed to get KDL chain from tree: ");
+    RCLCPP_ERROR_STREAM(get_node()->get_logger(), "  " << root_link_ << " --> " << tip_link_);
+    RCLCPP_ERROR_STREAM(get_node()->get_logger(), "  Tree has " << tree_.getNrOfJoints() << " joints");
+    RCLCPP_ERROR_STREAM(get_node()->get_logger(), "  Tree has " << tree_.getNrOfSegments() << " segments");
+    RCLCPP_ERROR_STREAM(get_node()->get_logger(), "  The segments are:");
+
+    KDL::SegmentMap segment_map = tree_.getSegments();
+    KDL::SegmentMap::iterator it;
+
+    for (it = segment_map.begin(); it != segment_map.end(); it++) {
+        RCLCPP_ERROR(get_node()->get_logger(), "    %s", std::string((*it).first).c_str());
+    }
+}
+
+void DirectForceController::kdl_chain_success_print() {
+    RCLCPP_INFO(get_node()->get_logger(), "Got kdl chain");
+
+    // debug: print kdl tree and kdl chain
+    RCLCPP_INFO(get_node()->get_logger(), "  %s --> %s", root_link_.c_str(), tip_link_.c_str());
+    RCLCPP_INFO(get_node()->get_logger(), "  Tree has %d joints", tree_.getNrOfJoints());
+    RCLCPP_INFO(get_node()->get_logger(), "  Tree has %d segments", tree_.getNrOfSegments());
+    RCLCPP_INFO(get_node()->get_logger(), "  The kdl_tree_ segments are:");
+
+    // Print the segments of the KDL tree
+    KDL::SegmentMap segment_map = tree_.getSegments();
+    KDL::SegmentMap::iterator it;
+    for (it = segment_map.begin(); it != segment_map.end(); it++)
+    {
+    RCLCPP_INFO(get_node()->get_logger(), "    %s", std::string((*it).first).c_str());
+    }
+    RCLCPP_INFO(get_node()->get_logger(), "  Chain has %d joints", chain_.getNrOfJoints());
+    RCLCPP_INFO(get_node()->get_logger(), "  Chain has %d segments", chain_.getNrOfSegments());
+    RCLCPP_INFO(get_node()->get_logger(), "  The kdl_chain_ segments are:");
+    for (unsigned int i = 0; i < chain_.getNrOfSegments(); i++) {
+        const KDL::Segment& segment = chain_.getSegment(i);
+        RCLCPP_INFO(get_node()->get_logger(), "    %s", segment.getName().c_str());
+    }
+}
+
+}  // namespace project
+#include "pluginlib/class_list_macros.hpp"
+PLUGINLIB_EXPORT_CLASS(project::DirectForceController,
+                       controller_interface::ControllerInterface)

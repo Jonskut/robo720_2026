@@ -1,84 +1,101 @@
-# Final Project Plan
+Final Project: Compliant Head-Patting Arm
 
-## Goal
+This project combines Exercises 1-7 into a single system. Do not start from scratch. Reuse your solutions from the exercises whenever possible. The project is primarily an integration task.
 
-Build a simulated FR3 conveyor task that combines motion control (ex1–4),
-ArUco visual servoing (ex5), obstacle avoidance (ex6), and compliant patting
-(ex7). Heads with ArUco tags move along a conveyor. The arm waits above a
-visible head, approaches it, makes a gentle compliant contact, then retreats.
-Large obstacles may be read directly from Gazebo poses; obstacle perception is
-out of scope.
+Development Order
+Step 0: Verify the Simulation Environment
 
-## Integration constraints
+Before writing any control code, make sure:
 
-- Keep the implementation in this ROS 2 `project` package.
-- Use one effort controller for all arm torques; do not activate competing
-  controllers that claim the same effort command interfaces.
-- Reuse `franka_kdl` for kinematics/dynamics, `ex5` for ArUco detection,
-  `ex6` for obstacle geometry and potential-field avoidance, and `ex7` for
-  impedance/compliance.
-- Keep perception and simulation interfaces separate from the real-time
-  controller update loop using the existing ROS topics and realtime buffers.
-- Treat `project.old` as a reference copy; do not remove or edit it during
-  implementation.
+Gazebo launches correctly.
+The FR3 robot is present and controllable.
+The conveyor is moving.
+Head objects with ArUco markers appear on the conveyor.
+The conveyor-mounted moving obstacle is intentionally omitted until the final
+feature step, after motion, visual servoing, and compliant patting are ready.
+TF frames, camera images, and RViz visualizations are working.
 
-## Small-step implementation and verification
+Do not continue until the simulation environment is fully operational.
 
-1. **[x] Restore the active package baseline.** Reuse the existing
-   `project.old` package files in `project/`. Since `project.old` is also
-   discovered as a package named `project`, build only the active package with
-   `colcon build --base-paths src/robo720_2026/project --packages-select project --symlink-install`.
-2. **[x] Verify simulation assets and launch wiring.** Check the world, head/tag,
-   conveyor, obstacle, robot description, bridges, and node/topic names.
-   The detector uses a fixed side-mounted camera outside the arm's normal
-   workspace; transform its observations using `camera_pose` in `fr3_link0`.
-   Keep the raised conveyor within its field of view and verify the optical
-   extrinsics with live detections.
-3. **Make the task sequence explicit.** Implement or refine a small controller
-   state machine for waiting above a detected tag, approaching, compliant
-   patting, and retreating. Loss of the tag must not produce an unsafe target.
-   Verify state transitions and marker-loss behavior.
-4. **Validate obstacle avoidance.** Reuse ex6 obstacle descriptions and Gazebo
-   pose updates; ensure APF repulsion is combined with the task torque without
-   disabling impedance. Verify the controller build and obstacle topic/pose
-   contract.
-5. **Validate the end-to-end demo.** Build, launch Gazebo, confirm marker
-   detection and target updates, confirm head motion and obstacle updates, and
-   observe a compliant pat and obstacle dodge. Record any environment-limited
-   simulation checks.
+Step 1: Motion Control (Ex1-4)
 
-## Scope decisions
+Reuse your KDL-based motion controller.
 
-- The conveyor and obstacle are simulation-only, and obstacle positions come
-  from Gazebo rather than a perception pipeline.
-- Prefer a simple repeatable head motion and one large obstacle over adding
-  extra sensors or planning infrastructure.
-- Do not duplicate exercise implementations unless integration requires a
-  small adapter or safety fix.
+Verify that the robot can:
 
-## Progress
+Track a manually specified Cartesian goal pose.
+Maintain a downward-facing end-effector orientation.
+Step 2: Visual Servoing (Ex5)
 
-- Restored the active package from `project.old`; the targeted package build
-  passes.
-- Implemented the hover/pat/retreat controller state machine with marker-age
-  handling and initialized its hold target from measured FK.
-- Fixed conveyor updates to use Gazebo's batched pose service and keep each tag
-  paired with its head. Pair movement is verified from Gazebo pose messages.
-- Corrected the head visual/collision alignment and placed each marker above
-  the rendered head surface.
-- Raised the conveyor belt to the robot base box's top (world z=1.0), with the
-  heads and obstacle moved to the same level. Relocated the fixed camera to the
-  side of the arm's workspace to reduce occlusion.
-- The side camera sees tags on the raised conveyor and OpenCV detects them.
-  Its optical pose and the 0.1026 m printed-marker size reproduce the known
-  Gazebo marker location within 5 mm. The robot partially occludes one tag in
-  the sampled frame, while the other remains visible.
-- Corrected obstacle repulsion to use linear surface clearance, with a
-  recovery direction for points inside the box. The targeted package build
-  passes; live obstacle dodging is still unverified.
-- Moved the conveyor closer to the arm and slowed it, then synchronized its
-  timer to Gazebo simulation time so rendering load cannot make heads outrun
-  the controller.
-- Bounded Gazebo runs confirm nonempty marker detections and controller goal
-  TFs. The hover-to-contact transition and obstacle dodge remain unverified;
-  simulation rendering was too slow to reach contact during the runs.
+Replace the manual goal with the detected ArUco marker pose.
+
+Verify that the robot:
+
+Detects the marker.
+Tracks a moving head.
+Waits above the head at a fixed offset.
+Step 3: Compliant Patting (Ex7)
+
+Reuse your impedance controller.
+
+Verify that the robot:
+
+Descends toward the head.
+Complies during contact.
+Performs a gentle pat rather than a rigid push.
+
+Step 4: Obstacle Avoidance (Ex6) — Do This Last
+
+Only after motion, visual servoing, and compliant patting are ready, add
+potential-field avoidance using the obstacle pose from Gazebo TF.
+
+Verify that the robot:
+
+Still reaches the goal.
+Deviates around the obstacle when necessary.
+
+Visualize the obstacle in RViz using /markers.
+Step 5: Integrate Everything
+
+Combine all components:
+
+Detect the head.
+Move above it using visual servoing.
+Avoid the obstacle if necessary.
+Perform a compliant pat.
+Return to the waiting position.
+Expected Result
+
+The final system should demonstrate:
+
+KDL-based motion control (franka_kdl::Solver)
+ArUco visual servoing
+Potential-field obstacle avoidance
+Impedance-based compliant patting
+
+Build and test one step at a time, verifying each stage before moving to the next. Most of the required functionality already exists in your Exercise 1-7 solutions and should be reused whenever possible.
+
+Progress report (2026-12-01)
+
+- Step 0 is verified: Gazebo, FR3 controllers, conveyor, ArUco detection, camera, TF, and RViz are operational.
+- The conveyor-mounted moving obstacle is intentionally absent from the scene
+  and obstacle avoidance is disabled until the final feature step.
+- The project starts its local `DirectForceController` as the only arm command
+  controller (alongside the joint-state broadcaster). Effort commands and the
+  Gazebo ForceTorque system publish live sensor data.
+- Visual servoing and box-obstacle repulsion code are available in that
+  controller. Obstacle avoidance is currently disabled; scene and marker
+  bridging cover the conveyor and head targets only.
+- Based on camera visibility feedback, the project uses an 80-degree camera
+  field of view, a lateral wrist-camera mount offset, an adjusted observation
+  yaw, and a 0.35 m hover offset. The whole tag stayed visible during a
+  12-second smoke test with 94 valid poses from 161 image samples. The conveyor
+  moves at a 0.05 m amplitude over a 24-second period. Pat descent/retreat
+  currently take 4/2 seconds.
+- An earlier, faster patting test produced an excessive force spike. With the
+  obstacle removed, a 30-second smoke test reached approach, waiting,
+  descending, contact, and retreat; the controller logged a 0.30 N peak during
+  its contact phase. This verifies one low-force contact-phase cycle, but
+  does not independently confirm physical contact or pat quality.
+- Do not add another arm command controller. Validate repeatable compliant
+  contact before restoring the obstacle as the final feature.

@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <sdf version="1.9">
-  <model name="aruco_default">
+  <model name="head_marker">
     <static>true</static>
     <link name="aruco_link">
       <visual name="aruco_visual">

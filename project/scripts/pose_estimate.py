@@ -13,7 +13,7 @@ class ArucoView(Node):
         self.declare_parameter('camera_info_topic', '/camera/camera_info')
         self.declare_parameter('dictionary', 'DICT_4X4_50')
         self.declare_parameter('marker_id', 0)
-        self.declare_parameter('marker_length_m', 0.1026)
+        self.declare_parameter('marker_length_m', 0.15)
 
         it = self.get_parameter('image_topic').value
         ct = self.get_parameter('camera_info_topic').value
@@ -23,6 +23,7 @@ class ArucoView(Node):
 
         self.rvec = None
         self.tvec = None
+        self.last_center = None
 
         # Publisher for the marker pose
         self.marker_pub = self.create_publisher(Float64MultiArray, '/marker_pose', 10)
@@ -77,16 +78,47 @@ class ArucoView(Node):
 
         if ids is not None and len(ids) > 0:
             ids = ids.flatten()
-            idx = int(np.where(ids == self.want_id)[0][0]) if (self.want_id in ids and self.want_id >= 0) else 0
-            mc = [corners[idx]]
+            candidates = (
+                np.flatnonzero(ids == self.want_id)
+                if self.want_id >= 0
+                else np.arange(len(ids))
+            )
 
-            rvec, tvec, _ = cv2.aruco.estimatePoseSingleMarkers(mc, self.mlen, self.K, self.D)
+            if len(candidates) > 0:
+                centers = {
+                    int(idx): np.mean(corners[idx][0], axis=0)
+                    for idx in candidates
+                }
+                if self.last_center is None:
+                    image_center = np.array([img.shape[1] / 2, img.shape[0] / 2])
+                    idx = min(
+                        centers,
+                        key=lambda candidate: np.linalg.norm(
+                            centers[candidate] - image_center
+                        ),
+                    )
+                else:
+                    idx = min(
+                        centers,
+                        key=lambda candidate: np.linalg.norm(
+                            centers[candidate] - self.last_center
+                        ),
+                    )
+                self.last_center = centers[idx]
+                mc = [corners[idx]]
 
-            self.rvec = np.squeeze(rvec)
-            self.tvec = np.squeeze(tvec)
+                rvec, tvec, _ = cv2.aruco.estimatePoseSingleMarkers(
+                    mc, self.mlen, self.K, self.D
+                )
 
-            cv2.aruco.drawDetectedMarkers(img, mc, np.array([[ids[idx]]]))
-            cv2.drawFrameAxes(img, self.K, self.D, rvec, tvec, self.mlen*0.5)
+                self.rvec = np.squeeze(rvec)
+                self.tvec = np.squeeze(tvec)
+
+                cv2.aruco.drawDetectedMarkers(img, mc, np.array([[ids[idx]]]))
+                cv2.drawFrameAxes(img, self.K, self.D, rvec, tvec, self.mlen*0.5)
+            else:
+                self.rvec = None
+                self.tvec = None
 
         else:
             self.rvec = None

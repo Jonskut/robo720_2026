@@ -23,10 +23,10 @@ def generate_launch_description():
 
     # RViz config file
     rviz_config = PathJoinSubstitution(
-        [FindPackageShare("ex2"), "config", "rviz_config.rviz"]
+        [FindPackageShare("ex2"), "config", "default_config.rviz"]
     )
 
-    # PlotJuggler config file
+    # RViz config file
     plotjuggler_config = PathJoinSubstitution(
         [FindPackageShare("ex2"), "config", "plotjuggler_config.xml"]
     )
@@ -44,12 +44,12 @@ def generate_launch_description():
             " ",
             "sim_ignition:=true",
             " ",
-            "camera:=true",
+            "simulation_controllers:=",
+            joint_state_broadcaster_config,
             " ",
             "end_effector:=ft_sensor",
             " ",
-            "simulation_controllers:=",
-            joint_state_broadcaster_config,
+            "camera:=true",
             " ",
             "effort_commands:=true",
         ],
@@ -128,7 +128,7 @@ def generate_launch_description():
         arguments=[
             "/camera/image@sensor_msgs/msg/Image@ignition.msgs.Image",
             "/camera/camera_info@sensor_msgs/msg/CameraInfo@ignition.msgs.CameraInfo",
-            "/force_torque@geometry_msgs/msg/WrenchStamped@ignition.msgs.Wrench"
+            "/sensor_joint/force_torque@geometry_msgs/msg/WrenchStamped@ignition.msgs.Wrench"
         ],
     )
 

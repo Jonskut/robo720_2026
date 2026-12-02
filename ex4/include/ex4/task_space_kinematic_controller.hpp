@@ -61,17 +61,25 @@ class TaskSpaceKinematicController : public controller_interface::ControllerInte
         std::unique_ptr<Solver> solver_;
 
         // Eigen variables
+        Vector7d q_;
+        Vector7d qd_; // desired joint positions
+        Vector6d xe_; // pose error in task space
+        Vector6d xd_dot_; // desired end effector velocity
         Vector7d q_dot_cmd_; // velocity commands
+        Eigen::Matrix<double, NUM_TASK, NUM_JOINTS> J_;
+        Eigen::Matrix<double, NUM_JOINTS, NUM_TASK> J_pinv_; // Jacobian pseudo-inverse
 
         // KDL variables
         KDL::JntArray q_kdl_;
-        KDL::Jacobian jac_;
-        Eigen::Matrix<double, NUM_JOINTS, NUM_TASK> jac_pinv_;
-        KDL::Frame pose_e_;
-
-        double Kp_ = 1.2;
+        KDL::JntArray qd_kdl_;
+        KDL::Frame x_kdl_;
+        KDL::Twist xe_kdl_;
+        KDL::Jacobian J_kdl_;
 
         double elapsed_time_{0.0};
+
+        std::vector<double> p_gains_;
+        Vector6d Kp_;
 
         // Subscriber callback 
         void goal_pose_callback(const std::shared_ptr<geometry_msgs::msg::PoseStamped> msg);

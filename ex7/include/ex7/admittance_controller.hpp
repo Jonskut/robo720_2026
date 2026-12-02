@@ -73,11 +73,14 @@ class AdmittanceController : public controller_interface::ControllerInterface {
         Eigen::Matrix<double, NUM_TASK, NUM_JOINTS> J_dot_;
         Vector7d q_;
         Vector7d q_dot_;
+        Vector6d xe_;  // task space error
+        Vector6d x_dot_;
         Vector6d h_e_;  // external measured forces and torques
         Vector6d h_e_old_;
+        Vector7d u_;
         Vector7d tau_; // torque command
-        Vector7d tau_pos_;
-        Vector7d tau_null_;
+        // For admittance controller (compliant frame)
+        Vector6d xt_;
 
         // KDL variables
         KDL::JntSpaceInertiaMatrix M_kdl_;
@@ -89,33 +92,25 @@ class AdmittanceController : public controller_interface::ControllerInterface {
         KDL::JntArray q_dot_kdl_;
         KDL::Frame x_kdl_;
         KDL::Frame xd_kdl_;
-
-        // ex7 added
-        Vector6d z_tilde_ = Vector6d::Zero();
-        Vector6d z_tilde_dot_ = Vector6d::Zero();
-        Vector6d z_tilde_ddot_ = Vector6d::Zero();
-        Vector7d u_;
-
-        Eigen::Matrix<double,6,6> Mt_;
-        Eigen::Matrix<double,6,6> Md_;
-        Eigen::Matrix<double,6,6> KPt_;
-        Eigen::Matrix<double,6,6> KDt_;
-        Eigen::Matrix<double,6,6> Kp_;
-        Eigen::Matrix<double,6,6> Kd_;
-
-        double wn_admittance_ = 3.0;
-        double zeta_admittance_ = 0.8;
-        double wn_ = 10.0;
-        double zeta_ = 1.0;
-
-        Vector6d xd_ddot_ = Vector6d::Zero();
-        Vector6d x_dot_tilde_;
-        Vector6d x_dot_;
-        Vector6d x_tilde_;
-
-        KDL::Frame Tt_;
+        KDL::Twist xe_kdl_;
+        // For admittance control
+        KDL::Twist ze_kdl_;
+        KDL::Twist ze_dot_kdl_;
+        KDL::Twist ze_ddot_kdl_;
+        KDL::Frame xt_kdl_;
 
         double elapsed_time_{0.0};
+
+        std::vector<double> pt_gains_;
+        std::vector<double> dt_gains_;
+        std::vector<double> virtual_mass_;
+        std::vector<double> p_gains_;
+        std::vector<double> d_gains_;
+        Vector6d Kpt_;
+        Vector6d Kdt_;
+        Eigen::DiagonalMatrix<double, 6> Mt_;
+        Vector6d Kp_;
+        Vector6d Kd_;
 
         // For writing the parameter on non-RT thread and reading it in RT update() loop
         std::atomic<bool> use_fake_wrench_{true};

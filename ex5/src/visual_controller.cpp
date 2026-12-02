@@ -36,36 +36,23 @@ controller_interface::return_type VisualController::update(
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
         q_kdl_(i) = position_interface_vals_(i);
         q_dot_kdl_(i) = velocity_interface_vals_(i);
-
-        q_camera(i) = position_interface_vals_(i);
     }
 
     // Get the current EE pose
     solver_->computeFK(q_kdl_, x_kdl_);
 
-    // Get camera pose in world coordinates
-    camera_solver_->computeFK(q_camera, T_base_cam_);
-
-    if (!marker_detected_.load()) {  // Follow wave trajectory
+    if (!marker_found_) {  // Follow wave trajectory
         xd_kdl_ = *rt_trajectory_buffer_.readFromRT()->get();
     }
     else {  // Track the marker
         // Read the marker pose
         T_cam_marker_ = *rt_marker_pose_buffer_.readFromRT()->get();
 
-        // Transform marker pose into robot base coordinates 
-        KDL::Frame T_base_marker = T_base_cam_ * T_cam_marker_;
-
-        // Adding offsets, rotation around base x-axis (trust) and z offset in base frame
-        KDL::Frame T_offset(
-            KDL::Rotation::RotX(M_PI),
-            KDL::Vector(0.0, 0.0, 0.4)
-        );
-
-        xd_kdl_ = KDL::Frame(
-            T_offset.M * T_base_marker.M,   // rotate about marker's x axis
-            T_base_marker.p + T_offset.p    // offset in base frame
-        );
+        // Desired pose in base frame (update only if the detection changed)
+        if (pose_detected_) {
+            solver_optical_->computeFK(q_kdl_, T_base_cam_); // camera pose
+            xd_kdl_ = T_base_cam_ * T_cam_marker_ * T_marker_goal_;
+        }
     }
 
     // Get the error in task space
@@ -105,7 +92,9 @@ controller_interface::return_type VisualController::update(
         command_interfaces_[i].set_value(tau_(i));
     }
 
-    publish_marker_tf();
+    if (true) {
+        publish_marker_tf();
+    }
 
     return controller_interface::return_type::OK;
 }
@@ -121,6 +110,7 @@ CallbackReturn VisualController::on_init() {
 
         root_link_ = auto_declare<std::string>("root_link", root_link_);
         tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
+
         optical_link_ = auto_declare<std::string>("optical_link", optical_link_);
 
         p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
@@ -191,23 +181,19 @@ CallbackReturn VisualController::on_configure(
         kdl_chain_success_print(tip_link_, chain_);
     }
 
-    //Get chain for camera to base transformation
-    if (!tree_.getChain(root_link_, optical_link_, base_camera_chain_)) {
+    // Get the KDL chain from base to optical link
+    if (!tree_.getChain(root_link_, optical_link_, chain_optical_)) {
         kdl_chain_error_print(optical_link_);
 
         return CallbackReturn::ERROR;
     }
     else {
-        kdl_chain_success_print(optical_link_, base_camera_chain_);
+        kdl_chain_success_print(optical_link_, chain_optical_);
     }
 
     // Create a Solver instance
     solver_.reset(new Solver(chain_));
-    camera_solver_.reset(new Solver(base_camera_chain_));
-
-    q_camera = KDL::JntArray(base_camera_chain_.getNrOfJoints());
-    camera_solver_->computeFK(q_camera, T_base_cam_);
-
+    solver_optical_.reset(new Solver(chain_optical_));
 
     // Create a subscription for the joint command
     marker_pose_subscriber_ = get_node()->create_subscription<std_msgs::msg::Float64MultiArray>(
@@ -264,7 +250,9 @@ CallbackReturn VisualController::on_activate(
     q_kdl_.resize(NUM_JOINTS);
     q_dot_kdl_.resize(NUM_JOINTS);
 
+    T_base_cam_ = KDL::Frame::Identity();
     T_cam_marker_ = KDL::Frame::Identity();
+    T_marker_goal_ = KDL::Frame(KDL::Rotation::EulerZYX(0.0, 0.0, M_PI), KDL::Vector(0.0, 0.0, 0.3));
 
     return CallbackReturn::SUCCESS;
 }
@@ -313,7 +301,10 @@ void VisualController::trajectory_callback(const std::shared_ptr<std_msgs::msg::
 
 // Marker pose in camera optical frame
 void VisualController::marker_pose_callback(const std::shared_ptr<std_msgs::msg::Float64MultiArray> msg) {
-    if (msg->data.size() > 0) {
+    if (msg->data.size() == 0) {
+        pose_detected_.store(false);
+    }
+    else {
         double xx, xy, xz, yx, yy, yz, zx, zy, zz, tx, ty, tz;
         xx = msg->data[0], xy = msg->data[1];  xz = msg->data[2];
         yx = msg->data[3], yy = msg->data[4];  yz = msg->data[5];
@@ -323,9 +314,8 @@ void VisualController::marker_pose_callback(const std::shared_ptr<std_msgs::msg:
         auto T_cam_marker = std::make_shared<KDL::Frame>(
             KDL::Frame(KDL::Rotation(xx, xy, xz, yx, yy, yz, zx, zy, zz), KDL::Vector(tx, ty, tz)));
         rt_marker_pose_buffer_.writeFromNonRT(T_cam_marker);
-        marker_detected_.store(true); // Set the flag to indicate that the marker has been detected
-    } else {
-        marker_detected_.store(false); // Set the flag to indicate that the marker has not been detected
+        pose_detected_.store(true);
+        marker_found_.store(true);
     }
 }
 
@@ -336,7 +326,7 @@ void VisualController::publish_marker_tf() {
 
     t.header.stamp = get_node()->get_clock()->now();
     t.header.frame_id = "fr3_link0";
-    t.child_frame_id = "goal_pose";
+    t.child_frame_id = "aruco_marker";
 
     t.transform.translation.x = f.p.x();
     t.transform.translation.y = f.p.y();

@@ -28,6 +28,7 @@ class ArucoView(Node):
         self.marker_pub = self.create_publisher(Float64MultiArray, '/marker_pose', 10)
 
         # dictionary (compat)
+        #dict_id = getattr(cv2.aruco, dict_name, cv2.aruco.DICT_6X6_250)
         dict_id = getattr(cv2.aruco, dict_name, cv2.aruco.DICT_4X4_50)  # This is the dict in launch file
         try:
             self.aruco_dict = cv2.aruco.getPredefinedDictionary(dict_id)

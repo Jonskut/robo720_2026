@@ -3,9 +3,8 @@ from ament_index_python.packages import get_package_share_directory
 
 from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription, SetEnvironmentVariable
-from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import Command, FindExecutable, PathJoinSubstitution, EnvironmentVariable
+from launch.substitutions import Command, FindExecutable, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from launch_ros.parameter_descriptions import ParameterValue
@@ -18,12 +17,17 @@ def generate_launch_description():
 
     # World file
     world_file = os.path.join(
-        get_package_share_directory("ex7"), "world", "spring_world.sdf"
+        get_package_share_directory("ex7"), "world", "force_world.sdf"
     )
 
     # RViz config file
     rviz_config = PathJoinSubstitution(
         [FindPackageShare("ex7"), "config", "config.rviz"]
+    )
+
+    # Plotjuggler config file
+    plotjuggler_config = PathJoinSubstitution(
+        [FindPackageShare("ex7"), "config", "plotjuggler_config.xml"]
     )
 
     # Find the robot description file
@@ -100,7 +104,7 @@ def generate_launch_description():
         executable="rviz2",
         output="screen",
         arguments=[
-            '-d',
+            "-d",
             rviz_config
         ]
     )
@@ -110,7 +114,10 @@ def generate_launch_description():
         package="plotjuggler",
         executable="plotjuggler",
         output="screen",
-        arguments=[]
+        arguments=[
+            "-l",
+            plotjuggler_config,
+        ]
     )
 
     # Fake Wrench publisher

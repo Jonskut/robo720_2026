@@ -36,6 +36,11 @@ def generate_launch_description():
         get_package_share_directory("ex5"), "world", "cam_world.sdf"
     )
 
+    # RViz config file
+    rviz_config = PathJoinSubstitution(
+        [FindPackageShare("ex5"), "config", "config.rviz"]
+    )
+
     # Find the robot description file
     robot_description_xacro = Command(
         [
@@ -119,7 +124,10 @@ def generate_launch_description():
         package="rviz2",
         executable="rviz2",
         output="screen",
-        arguments=[]
+        arguments=[
+            "-d",
+            rviz_config
+        ]
     )
 
     # Bridge Gazebo topics to ROS
@@ -138,14 +146,14 @@ def generate_launch_description():
         package='ex5',
         executable='pose_estimate.py',  
         output='screen',
-        arguments=[
-            '--ros-args',
-            '-p', 'image_topic:=/camera/image',
-            '-p', 'camera_info_topic:=/camera/camera_info',
-            '-p', 'dictionary:=DICT_4X4_50',
-            '-p', 'marker_id:=0',
-            '-p', 'marker_length_m:=0.15',
-        ],
+        # arguments=[
+        #     '--ros-args',
+        #     '-p', 'image_topic:=/rgb_camera/image',
+        #     '-p', 'camera_info_topic:=/rgb_camera/camera_info',
+        #     '-p', 'dictionary:=DICT_4X4_50',
+        #     '-p', 'marker_id:=0',
+        #     '-p', 'marker_length_m:=0.15',
+        # ],
     )
 
     nodes_to_start = [

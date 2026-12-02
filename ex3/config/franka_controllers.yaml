@@ -29,4 +29,11 @@ joint_controller:
     state_interfaces:
       - position
       - velocity
-    controller_gain: 1.2
+    p_gains: # This is for students to configure
+      - 2.0
+      - 2.0
+      - 2.0
+      - 2.0
+      - 2.0
+      - 2.0
+      - 2.0

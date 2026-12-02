@@ -53,75 +53,41 @@ controller_interface::return_type AdmittanceController::update(
         h_e_ = *rt_force_torque_.readFromRT()->get();
     }
 
-    // Low-pass filter force measurement in sensor frame
+    // Low-pass filter force measurement
     h_e_ = h_e_old_ + 0.8 * (h_e_ - h_e_old_);
     h_e_old_ = h_e_;
 
-    /**
-     * TODO: Rotate from sensor frame to desired pose frame.
-     * hint: we can do two separate rotations, like when chaining transforms
-     */
-     KDL::Vector p = x_kdl_.p;
-     Eigen::Matrix<double, 3, 3> p_hat;
-     p_hat << 0, -p.z(), p.y(),
-              p.z(), 0, -p.x(),
-             -p.y(), p.x(), 0;
-     Eigen::Matrix<double, 3, 3> R;
-     R << x_kdl_.M.data[0], x_kdl_.M.data[1], x_kdl_.M.data[2],
-          x_kdl_.M.data[3], x_kdl_.M.data[4], x_kdl_.M.data[5],
-          x_kdl_.M.data[6], x_kdl_.M.data[7], x_kdl_.M.data[8];
-     Eigen::Matrix<double, 6, 6> Adj;
-     Adj.block<3,3>(0,0) = R;
-     Adj.block<3,3>(0,3).setZero();
-     Adj.block<3,3>(3,0) = p_hat * R;
-     Adj.block<3,3>(3,3) = R;
+    // Rotate from sensor frame to base frame
+    auto R = x_kdl_.M.data;
+    Eigen::Matrix3d R_sensor;
+    R_sensor << R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]; 
+    h_e_.head(3) = R_sensor * h_e_.head(3);
+    h_e_.tail(3) = R_sensor * h_e_.tail(3);
 
-     h_e_ = Adj * h_e_;
-    /**
-     * TODO: Compute the compliant frame.
-     * hint: use equations 11-13 from the assignment to get z_tilde and integrate
-     * to get compliant frame with code snippets shown in assignment.
-     * You can also use ODE solver to get z_tilde.
-     */
-    // ex7 added
-    // gains
-    KPt_ = 1.0 * (Mt_ * (wn_admittance_ * wn_admittance_));
-    KDt_ = 1.0 * (2.0 * zeta_admittance_ * (KPt_ * Mt_).cwiseSqrt());
+    // Rotate from base frame to the desired pose frame
+    R = xd_kdl_.M.data;
+    Eigen::Matrix3d R_d;
+    R_d << R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8];
+    h_e_.head(3) = R_d.transpose() * h_e_.head(3);
+    h_e_.tail(3) = R_d.transpose() * h_e_.tail(3);
 
-    Kp_ = 1.0 * Md_ * (wn_ * wn_);
-    Kd_ = 1.0 * (2.0 * zeta_ * (Kp_ * Md_).cwiseSqrt());
-
-    // z_tilde = diff(Tdesired, Tcompliant)
-    z_tilde_ddot_ = Mt_.inverse() *
-                    (h_e_ - KDt_ * 
-                     z_tilde_dot_ - KPt_ *
-                     z_tilde_);
-    z_tilde_dot_ += z_tilde_ddot_ * dt;
-    z_tilde_ += z_tilde_dot_ * dt;
-    
-    KDL::Twist z_twist(
-        KDL::Vector(
-            -z_tilde_(0),
-            -z_tilde_(1),
-            -z_tilde_(2)),
-        KDL::Vector(
-            -z_tilde_(3),
-            -z_tilde_(4),
-            -z_tilde_(5)));
-
-    Tt_ = xd_kdl_ * KDL::addDelta(
-                    KDL::Frame::Identity(), 
-                    z_twist, 
-                    1.0);
-    /**
-     * TODO: Compute error in task space.
-     */
-    KDL::Twist x_error = KDL::diff(x_kdl_, Tt_);
-
-    for(int i = 0; i < 6; ++i)
-    {
-        x_tilde_(i) = x_error(i);
+    // Outer loop: update compliant frame
+    // Integrate ze
+    for (int i = 0; i < 3; ++i) {
+        ze_ddot_kdl_.vel(i) = (h_e_(i) - Kdt_(i) * ze_dot_kdl_.vel(i) - Kpt_(i) * ze_kdl_.vel(i)) / Mt_.diagonal()(i);
+        ze_ddot_kdl_.rot(i) = (h_e_(i+3) - Kdt_(i+3) * ze_dot_kdl_.rot(i) - Kpt_(i+3) * ze_kdl_.rot(i)) / Mt_.diagonal()(i+3);
     }
+
+    // Semi-implicit Euler on the twist
+    ze_dot_kdl_ = ze_dot_kdl_ + ze_ddot_kdl_ * dt;
+    ze_kdl_     = ze_kdl_     + ze_dot_kdl_ * dt;
+
+    // Get compliant frame
+    xt_kdl_ = xd_kdl_ * KDL::addDelta(KDL::Frame::Identity(), -ze_kdl_, 1.0);
+
+    // Inner loop: inverse dynamics motion control
+    // Error in task space
+    xe_kdl_ = KDL::diff(x_kdl_, xt_kdl_);
 
     // Get dynamics parameters and Jacobian
     solver_->compute_dyn_params(q_kdl_, q_dot_kdl_, M_kdl_, G_kdl_, C_kdl_);
@@ -136,9 +102,15 @@ controller_interface::return_type AdmittanceController::update(
     J_dot_ = J_dot_kdl_.data;
     q_ = q_kdl_.data;
     q_dot_ = q_dot_kdl_.data;
+    
+    xe_(0) = xe_kdl_.vel.x(); xe_(1) = xe_kdl_.vel.y(); xe_(2) = xe_kdl_.vel.z();
+    xe_(3) = xe_kdl_.rot.x(); xe_(4) = xe_kdl_.rot.y(); xe_(5) = xe_kdl_.rot.z();
 
     // Jacobian pseudo-inverse
     solver_->get_damped_pseudo_inverse(J_, J_pinv_);
+
+    // End effector velocity
+    x_dot_ = J_ * q_dot_;
 
     // Null space stabilizing torque
     // 7DOF manipulator is redundant so some of the joints might move even
@@ -148,26 +120,12 @@ controller_interface::return_type AdmittanceController::update(
     Eigen::MatrixXd Lambda_inv = J_ * M_inv * J_.transpose();
     Eigen::MatrixXd J_bar = M_inv * J_.transpose() * Lambda_inv.inverse();
     Eigen::MatrixXd N = Eigen::MatrixXd::Identity(NUM_JOINTS, NUM_JOINTS) - J_.transpose() * J_bar.transpose();
-    tau_null_ = N.transpose() * (-0.75 * q_dot_);
+    Vector7d tau_null = N.transpose() * (-0.75 * q_dot_);
 
     // Compute torque command
-    /**
-     * TODO: compute tau_pos_ with inverse dynamics controller
-     */
-    x_dot_ = J_ * q_dot_;
-    x_dot_tilde_ = -x_dot_;
-
-    solver_->get_damped_pseudo_inverse(J_, J_pinv_);
-
-    u_ = J_pinv_ * Md_.inverse() *
-        (Md_ * xd_ddot_
-        + Kd_ * x_dot_tilde_
-        + Kp_ * x_tilde_
-        - Md_ * (J_dot_ * q_dot_));
-
-    tau_pos_ = M_ * u_ + C_ + G_;
-
-    tau_ = tau_pos_ + tau_null_;
+    u_ = J_pinv_ * (Kd_.cwiseProduct(-x_dot_) + Kp_.cwiseProduct(xe_) - 
+         J_dot_ * q_dot_);
+    tau_ = M_ * u_ + G_ + C_ + tau_null;
 
     // Send torque commands to the hardware command interface
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
@@ -188,6 +146,21 @@ CallbackReturn AdmittanceController::on_init() {
 
         root_link_ = auto_declare<std::string>("root_link", root_link_);
         tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
+
+        pt_gains_ = auto_declare<std::vector<double>>("pt_gains", pt_gains_);
+        dt_gains_ = auto_declare<std::vector<double>>("dt_gains", dt_gains_);
+        virtual_mass_ = auto_declare<std::vector<double>>("virtual_mass", virtual_mass_);
+        p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
+        d_gains_ = auto_declare<std::vector<double>>("d_gains", d_gains_);
+        Vector6d Mt_temp;
+        for (std::size_t i = 0; i < NUM_TASK; ++i) {
+            Kpt_(i) = pt_gains_.at(i);
+            Kdt_(i) = dt_gains_.at(i);
+            Mt_temp(i) = virtual_mass_.at(i);
+            Kp_(i) = p_gains_.at(i);
+            Kd_(i) = d_gains_.at(i);
+        }
+        Mt_.diagonal() = Mt_temp;
 
         auto_declare<bool>("use_fake_wrench", true);
     } 
@@ -323,6 +296,8 @@ CallbackReturn AdmittanceController::on_activate(
     J_dot_kdl_.resize(NUM_JOINTS);
     q_kdl_.resize(NUM_JOINTS);
     q_dot_kdl_.resize(NUM_JOINTS);
+    ze_kdl_ = KDL::Twist::Zero();
+    ze_dot_kdl_ = KDL::Twist::Zero();
 
     // Initialize realtime buffer
     auto xd = std::make_shared<KDL::Frame>();
@@ -335,17 +310,6 @@ CallbackReturn AdmittanceController::on_activate(
     rt_force_torque_.writeFromNonRT(h_e_ptr);
     rt_fake_wrench_.writeFromNonRT(h_e_ptr);
     h_e_old_ = Vector6d::Zero();
-
-    // ex7 added
-    Mt_.setIdentity();
-    Mt_ *= 2.0;
-
-    Md_.setIdentity();
-    Md_ *= 1.0;
-
-    z_tilde_.setZero();
-    z_tilde_dot_.setZero();
-    z_tilde_ddot_.setZero();
 
     return CallbackReturn::SUCCESS;
 }
@@ -393,6 +357,9 @@ void AdmittanceController::goal_pose_callback(const std::shared_ptr<geometry_msg
         msg->pose.orientation.x, msg->pose.orientation.y, msg->pose.orientation.z, msg->pose.orientation.w);
 
     rt_goal_pose_buffer_.writeFromNonRT(xd);
+    if (!KDL::Equal(*xd, *rt_goal_pose_buffer_.readFromNonRT()->get())) {
+        ze_kdl_ = KDL::Twist::Zero();  // TODO: make RT safe
+    }
 }
 
 // Force torque subscriber callback

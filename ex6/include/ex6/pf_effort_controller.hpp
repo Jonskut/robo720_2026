@@ -1,5 +1,5 @@
-#ifndef ROBO720_2026_EX6__POTENTIAL_FIELD_CONTROLLER_HPP_
-#define ROBO720_2026_EX6__POTENTIAL_FIELD_CONTROLLER_HPP_
+#ifndef ROBO720_2026_EX6__PF_EFFORT_CONTROLLER_HPP_
+#define ROBO720_2026_EX6__PF_EFFORT_CONTROLLER_HPP_
 
 #include "franka_kdl/robot_constants.hpp"
 #include "franka_kdl/solver.hpp"
@@ -25,14 +25,11 @@
 #include <kdl/tree.hpp>
 #include <kdl/chain.hpp>
 
-#include <joint_limits/joint_limits.hpp>
-#include <joint_limits/joint_limits_urdf.hpp>
-
 using CallbackReturn = rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
 
 namespace ex6 {
 
-class PotentialFieldController : public controller_interface::ControllerInterface {
+class PFEffortController : public controller_interface::ControllerInterface {
     public:
         // Controller interface
         controller_interface::InterfaceConfiguration command_interface_configuration() const override;
@@ -65,6 +62,13 @@ class PotentialFieldController : public controller_interface::ControllerInterfac
         Vector7d position_interface_vals_;
         Vector7d velocity_interface_vals_;
 
+        // Joint limits and variables for computing repulsive force (get from yaml file)
+        std::vector<double> joint_mins_;
+        std::vector<double> joint_maxs_;
+        double k_rep_;
+        double Q_joint_;
+        double Q_ee_;
+
         // For storing the obstacle data
         std::unordered_map<std::string, custom_msgs::msg::Obstacle> obstacle_map_;
         
@@ -76,27 +80,43 @@ class PotentialFieldController : public controller_interface::ControllerInterfac
         KDL::Chain chain_;
         std::unique_ptr<Solver> solver_;
 
-        // KDL variables
-        KDL::JntArray q_kdl_;
-        KDL::JntArray q_dot_kdl_;
-        KDL::Frame xd_kdl_;
-
-        KDL::JntArray q_desired_;
-        KDL::JntArray gravity_;
+        // Eigen variables
+        Eigen::Matrix<double, NUM_JOINTS, NUM_JOINTS> M_;
+        Vector7d G_;
+        Vector7d C_;
+        Eigen::Matrix<double, NUM_TASK, NUM_JOINTS> J_;
+        Eigen::Matrix<double, NUM_TASK, NUM_JOINTS> J_dot_;
+        Eigen::Matrix<double, NUM_JOINTS, NUM_TASK> J_pinv_;
+        Vector7d q_;
+        Vector7d q_dot_;
+        Vector6d xe_;  // task space error
+        Vector6d x_dot_;
+        Vector6d xd_dot_; // task space desired velocity
+        Vector7d u_;
+        Vector7d tau_; // torque command
         Vector7d tau_att_;
         Vector7d tau_rep_;
-        Vector7d tau_cmd_;
 
-        KDL::JntArray joint_min_;
-        KDL::JntArray joint_max_;
+        // KDL variables
+        KDL::JntSpaceInertiaMatrix M_kdl_;
+        KDL::JntArray G_kdl_;
+        KDL::JntArray C_kdl_;
+        KDL::Jacobian J_kdl_;
+        KDL::Jacobian J_dot_kdl_;
+        KDL::JntArray q_kdl_;
+        KDL::JntArray q_dot_kdl_;
+        KDL::Frame x_kdl_;
+        KDL::Frame xd_kdl_;
+        KDL::Twist xe_kdl_;
 
-        double repulsiveAPF(double distance, double distance_prime);
-        double Kp_ = 30;
-        double Kd_ = 40;
-        double threshold_ = 0.1;   // distance threshold for repulsive field
-        double k_ = 0.5;           // repulsive gain
-        
         double elapsed_time_{0.0};
+
+        std::vector<double> p_gains_;
+        std::vector<double> d_gains_;
+        std::vector<double> b_damping_;
+        Vector6d Kp_;
+        Vector6d Kd_;
+        Vector7d B_; // damping
 
         // Subscriber callbacks
         void goal_pose_callback(const std::shared_ptr<geometry_msgs::msg::PoseStamped> msg);
@@ -116,4 +136,4 @@ class PotentialFieldController : public controller_interface::ControllerInterfac
 
 }  // namespace ex6
 
-#endif  // ROBO720_2026_EX6__POTENTIAL_FIELD_CONTROLLER_HPP_
+#endif  // ROBO720_2026_EX6__PF_EFFORT_CONTROLLER_HPP_

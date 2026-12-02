@@ -35,18 +35,13 @@ controller_interface::return_type JointController::update(
     // Read the current desired joint position
     auto qd = *rt_trajectory_buffer_.readFromRT();
 
-    for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
-        qd_dot_(i) = qd->velocities.at(i);
-    }
-    
     // Kinematic controller
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
-        double feedback_term = controller_gain_ * (qd->positions.at(i) - q_(i));
+        double feedback_term = p_gains_.at(i) * (qd->positions.at(i) - q_(i));
+        double feedforward_term = qd->velocities.at(i);
         q_dot_cmd_(i) = feedback_term;
-
         if (use_feedforward_.load()) {
-            //double feedback_term = qd_dot_(i) + controller_gain_ * (qd->positions.at(i) - q_(i));
-            q_dot_cmd_(i) = qd_dot_(i) + feedback_term;
+            q_dot_cmd_(i) += feedforward_term;
         }
     }
 
@@ -68,8 +63,7 @@ CallbackReturn JointController::on_init() {
             "state_interfaces", state_interface_types_);
         root_link_ = auto_declare<std::string>("root_link", root_link_);
         tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
-        controller_gain_ = auto_declare<double>("controller_gain", controller_gain_);
-
+        p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
         auto_declare<bool>("use_feedforward", false);
     } 
     catch (const std::exception& e) {

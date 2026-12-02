@@ -44,8 +44,6 @@ def generate_launch_description():
             " ",
             "simulation_controllers:=",
             initial_joint_controllers,
-            # " ",
-            # "effort_commands:=true",
         ]
     )
     robot_description = {"robot_description": robot_description_xacro}

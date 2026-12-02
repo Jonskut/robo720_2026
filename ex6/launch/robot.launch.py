@@ -2,15 +2,23 @@ import os
 from ament_index_python.packages import get_package_share_directory
 
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription, SetEnvironmentVariable
-from launch.event_handlers import OnProcessExit
+from launch.actions import IncludeLaunchDescription, SetEnvironmentVariable, DeclareLaunchArgument
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import Command, FindExecutable, PathJoinSubstitution, EnvironmentVariable
+from launch.substitutions import Command, FindExecutable, PathJoinSubstitution, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from launch_ros.parameter_descriptions import ParameterValue
 
 def generate_launch_description():
+    controller_name = LaunchConfiguration("controller_name")
+
+    controller_launch_argument = DeclareLaunchArgument(
+        "controller_name",
+        default_value="pf_velocity_controller",
+        description="Which controller to use (velocity or torque).",
+        choices=["pf_velocity_controller", "pf_effort_controller"]
+    )
+
     # Initialize controller arguments
     initial_joint_controllers = PathJoinSubstitution(
         [FindPackageShare("ex6"), "config", "franka_controllers.yaml"]
@@ -21,7 +29,7 @@ def generate_launch_description():
         get_package_share_directory("ex6"), "world", "obstacle_world.sdf"
     )
 
-    # RViz config
+    # RViz config file
     rviz_config = PathJoinSubstitution(
         [FindPackageShare("ex6"), "config", "config.rviz"]
     )
@@ -66,7 +74,7 @@ def generate_launch_description():
     pf_controller_spawner = Node(
         package="controller_manager",
         executable="spawner",
-        arguments=["potential_field_controller", "--controller-manager", "/controller_manager"],
+        arguments=[controller_name, "--controller-manager", "/controller_manager"],
     )
 
     # GZ nodes
@@ -98,8 +106,8 @@ def generate_launch_description():
         executable="rviz2",
         output="screen",
         arguments=[
-            '-d',
-            rviz_config,
+            "-d",
+            rviz_config
         ]
     )
 
@@ -122,6 +130,7 @@ def generate_launch_description():
     )
 
     nodes_to_start = [
+        controller_launch_argument,
         robot_state_publisher_node,
         joint_state_broadcaster_spawner,
         pf_controller_spawner,

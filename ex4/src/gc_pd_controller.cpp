@@ -41,25 +41,23 @@ controller_interface::return_type GCPDController::update(
         xd->pose.orientation.x, xd->pose.orientation.y, xd->pose.orientation.z, xd->pose.orientation.w);
     KDL::Frame pose_d(rot_d, pos_d);
 
-    // Task 1
-    // Calculate desired q to use in controller
-    solver_->computeIK(
-        q_kdl_,       // initial guess: current q
-        pose_d,       // desired Cartesian pose
-        q_desired_     // output desired joint positions
-    );
+    // Inverse kinematics
+    solver_->computeIK(q_kdl_, pose_d, qd_kdl_);
 
-    // Calculate gravity for control
-    solver_->compute_gravity_vector(q_kdl_, gravity_);
-    
-    // Compute control command to tau_ variable
-    for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
-        tau_(i) = gravity_(i) 
-        + Kp_ * (q_desired_(i) - q_kdl_(i)) 
-        - Kd_ * q_dot_kdl_(i);
-    }
+    // Get gravity vector
+    solver_->compute_gravity_vector(q_kdl_, G_kdl_);
 
-    // Send torque commands to the hardware command interface
+    // Copy data to Eigen variables for matrix computations
+    G_ = G_kdl_.data;
+    q_ = q_kdl_.data;
+    q_dot_ = q_dot_kdl_.data;
+    qd_ = qd_kdl_.data;
+
+    // Compute torque command
+    e_ = qd_ - q_;
+    tau_ = G_ + Kp_.cwiseProduct(e_) - Kd_.cwiseProduct(q_dot_);
+
+    // Send velocity commands to the hardware command interface
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
         command_interfaces_[i].set_value(tau_(i));
     }
@@ -78,6 +76,13 @@ CallbackReturn GCPDController::on_init() {
 
         root_link_ = auto_declare<std::string>("root_link", root_link_);
         tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
+
+        p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
+        d_gains_ = auto_declare<std::vector<double>>("d_gains", d_gains_);
+        for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
+            Kp_(i) = p_gains_.at(i);
+            Kd_(i) = d_gains_.at(i);
+        }
     } 
     catch (const std::exception& e) {
         fprintf(stderr, "Exception thrown during init stage (on_init) with message: %s \n", e.what());
@@ -141,7 +146,7 @@ CallbackReturn GCPDController::on_configure(
     // Create a Solver instance
     solver_.reset(new Solver(chain_));
 
-    // Create a subscription for the goal pose
+    // Create a subscription for the joint command
     goal_pose_subscriber_ = get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
         "goal_pose", rclcpp::SystemDefaultsQoS(), std::bind(&GCPDController::goal_pose_callback,
         this, std::placeholders::_1));
@@ -181,10 +186,10 @@ CallbackReturn GCPDController::on_activate(
     updateJointStates();
     elapsed_time_ = 0.0;
 
+    G_kdl_.resize(NUM_JOINTS);
     q_kdl_.resize(NUM_JOINTS);
     q_dot_kdl_.resize(NUM_JOINTS);
-    q_desired_.resize(NUM_JOINTS);
-    gravity_.resize(NUM_JOINTS);
+    qd_kdl_.resize(NUM_JOINTS);
 
     // Initialize realtime buffer
     auto msg = std::make_shared<geometry_msgs::msg::PoseStamped>();

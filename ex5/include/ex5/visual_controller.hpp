@@ -45,8 +45,10 @@ class VisualController : public controller_interface::ControllerInterface {
         // Buffer for RT update() loop (store a shared_ptr instead of the message itself -> less copying)
         realtime_tools::RealtimeBuffer<std::shared_ptr<KDL::Frame>> rt_marker_pose_buffer_;
         realtime_tools::RealtimeBuffer<std::shared_ptr<KDL::Frame>> rt_trajectory_buffer_;
-        
-        std::atomic<bool> marker_detected_{false}; // Flag to indicate if the marker has been detected
+
+        // Flags
+        std::atomic<bool> pose_detected_ {false}; // updated for each received marker_pose message, false if no detection
+        std::atomic<bool> marker_found_{false}; // true when the marker is found for the first time
 
         // Marker TF broadcaster for RViz debug
         std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
@@ -65,12 +67,9 @@ class VisualController : public controller_interface::ControllerInterface {
 
         KDL::Tree tree_;
         KDL::Chain chain_;
+        KDL::Chain chain_optical_;
         std::unique_ptr<Solver> solver_;
-
-        KDL::Chain base_camera_chain_;
-        std::unique_ptr<Solver> camera_solver_;
-        KDL::Frame T_base_cam_;
-        KDL::JntArray q_camera;
+        std::unique_ptr<Solver> solver_optical_;
 
         // Eigen variables
         Eigen::Matrix<double, NUM_JOINTS, NUM_JOINTS> M_;
@@ -95,7 +94,9 @@ class VisualController : public controller_interface::ControllerInterface {
         KDL::Jacobian J_kdl_;
         KDL::JntArray q_kdl_;
         KDL::JntArray q_dot_kdl_;
+        KDL::Frame T_base_cam_;
         KDL::Frame T_cam_marker_;
+        KDL::Frame T_marker_goal_;
         KDL::Frame x_kdl_;
         KDL::Frame xd_kdl_;
         KDL::Twist xe_kdl_;

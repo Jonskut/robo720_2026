@@ -46,78 +46,31 @@ controller_interface::return_type DirectForceController::update(
     xd_kdl_ = *rt_goal_pose_buffer_.readFromRT()->get();
 
     if (use_force_measurement_.load()) {
-        // Read the force measurement
-        if (use_fake_wrench_.load()) {
-            h_e_ = *rt_fake_wrench_.readFromRT()->get();
-        }
-        else {
-            h_e_ = *rt_force_torque_.readFromRT()->get();
-        }
+        Vector6d h_e_ = *rt_force_torque_.readFromRT()->get();
 
         // Low-pass filter force measurement
         h_e_ = h_e_old_ + 0.8 * (h_e_ - h_e_old_);
         h_e_old_ = h_e_;
 
-        // Transform wrench from sensor frame to base frame using the Adjoint
-        KDL::Vector p = x_kdl_.p;
-        Eigen::Matrix<double, 3, 3> p_hat;
-        p_hat << 0, -p.z(), p.y(),
-                p.z(), 0, -p.x(),
-                -p.y(), p.x(), 0;
-        Eigen::Matrix<double, 3, 3> R;
-        R << x_kdl_.M.data[0], x_kdl_.M.data[1], x_kdl_.M.data[2],
-            x_kdl_.M.data[3], x_kdl_.M.data[4], x_kdl_.M.data[5],
-            x_kdl_.M.data[6], x_kdl_.M.data[7], x_kdl_.M.data[8];
-        Eigen::Matrix<double, 6, 6> Adj;
-        Adj.block<3,3>(0,0) = R;
-        Adj.block<3,3>(0,3).setZero();
-        Adj.block<3,3>(3,0) = p_hat * R;
-        Adj.block<3,3>(3,3) = R;
+        // Rotate from sensor frame to base frame
+        auto R = x_kdl_.M.data;
+        Eigen::Matrix3d R_sensor;
+        R_sensor << R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]; 
+        h_e_.head(3) = R_sensor * h_e_.head(3);
+        h_e_.tail(3) = R_sensor * h_e_.tail(3);
 
-        h_e_ = Adj * h_e_;
-        // gains
-        Kf_ = 1.0 * (Mt_ * (wn_dfc_ * wn_dfc_));
+        h_err_ = S_ * (h_d_ - h_e_);
+        ze_ = ze_ + Kpf_.cwiseProduct(h_err_) * dt;
 
-        Kp_ = 1.0 * Md_ * (wn_ * wn_);
-        Kd_ = 1.0 * (2.0 * zeta_ * (Kp_ * Md_).cwiseSqrt());
+        ze_kdl_.vel.x(ze_(0)); ze_kdl_.vel.y(ze_(1)); ze_kdl_.vel.z(ze_(2));
+        ze_kdl_.rot.x(ze_(3)); ze_kdl_.rot.y(ze_(4)); ze_kdl_.rot.z(ze_(5));
 
-        z_tilde_ += Kf_ * (h_d_ - h_e_) * dt;
-
-        // Clamp the compliant offset so the reference cannot run away
-        const double z_limit = 0.05;  // 5 cm / 5 rad maximum offset from the goal
-        for (int i = 0; i < 6; ++i) {
-            z_tilde_(i) = std::clamp(z_tilde_(i), -z_limit, z_limit);
-        }
-
-        Vector6d z_selected = S_ * z_tilde_;
-    
-        KDL::Twist z_twist(
-            KDL::Vector(
-                z_selected(0),
-                z_selected(1),
-                z_selected(2)),
-            KDL::Vector(
-                z_selected(3),
-                z_selected(4),
-                z_selected(5)));
-
-        Tg_ = KDL::addDelta(xd_kdl_,
-                            z_twist,
-                            1.0);
-
-        KDL::Twist x_error = KDL::diff(x_kdl_, Tg_);
-    
-        for(int i = 0; i < 6; ++i)
-        {
-            x_tilde_(i) = x_error(i);
-        }
+        xF_kdl_ = KDL::addDelta(xd_kdl_, ze_kdl_, 1.0);
+        xe_kdl_ = KDL::diff(x_kdl_, xF_kdl_);
     }
     else {
         // Error in task space
         xe_kdl_ = KDL::diff(x_kdl_, xd_kdl_);
-        for (int i = 0; i < 6; ++i) {
-            x_tilde_(i) = xe_kdl_(i);
-        }
     }
 
     // Get dynamics parameters and Jacobian
@@ -133,38 +86,27 @@ controller_interface::return_type DirectForceController::update(
     J_dot_ = J_dot_kdl_.data;
     q_ = q_kdl_.data;
     q_dot_ = q_dot_kdl_.data;
+    
+    xe_(0) = xe_kdl_.vel.x(); xe_(1) = xe_kdl_.vel.y(); xe_(2) = xe_kdl_.vel.z();
+    xe_(3) = xe_kdl_.rot.x(); xe_(4) = xe_kdl_.rot.y(); xe_(5) = xe_kdl_.rot.z();
 
     // Jacobian pseudo-inverse
     solver_->get_damped_pseudo_inverse(J_, J_pinv_);
 
+    // End effector velocity
+    x_dot_ = J_ * q_dot_;
+
     // Null space stabilizing torque
-    // 7DOF manipulator is redundant so some of the joints might move even
-    // when the end effector is in the goal pose. tau_null prohibits this
-    // without affecting the pose tracking
     Eigen::MatrixXd M_inv = M_.inverse();
     Eigen::MatrixXd Lambda_inv = J_ * M_inv * J_.transpose();
     Eigen::MatrixXd J_bar = M_inv * J_.transpose() * Lambda_inv.inverse();
     Eigen::MatrixXd N = Eigen::MatrixXd::Identity(NUM_JOINTS, NUM_JOINTS) - J_.transpose() * J_bar.transpose();
-    tau_null_ = N.transpose() * (-0.75 * q_dot_);
+    Vector7d tau_null = N.transpose() * (-0.75 * q_dot_);
 
     // Compute torque command
-    /**
-     * TODO: compute tau_pos_ with inverse dynamics controller
-     */
-    x_dot_ = J_ * q_dot_;
-    x_dot_tilde_ = -x_dot_;
-
-    solver_->get_damped_pseudo_inverse(J_, J_pinv_);
-
-    u_ = J_pinv_ * Md_.inverse() *
-        (Md_ * xd_ddot_
-        + Kd_ * x_dot_tilde_
-        + Kp_ * x_tilde_
-        - Md_ * (J_dot_ * q_dot_));
-
-    tau_pos_ = M_ * u_ + C_ + G_;
-
-    tau_ = tau_pos_ + tau_null_;
+    u_ = J_pinv_ * (Kd_.cwiseProduct(-x_dot_) + Kp_.cwiseProduct(xe_) - J_dot_ * q_dot_);
+    tau_pos_ = M_ * u_ + G_ + C_;
+    tau_ = tau_pos_ + tau_null;
 
     // Send torque commands to the hardware command interface
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
@@ -185,6 +127,23 @@ CallbackReturn DirectForceController::on_init() {
 
         root_link_ = auto_declare<std::string>("root_link", root_link_);
         tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
+
+        p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
+        d_gains_ = auto_declare<std::vector<double>>("d_gains", d_gains_);
+        pf_gains_ = auto_declare<std::vector<double>>("pf_gains", pf_gains_);
+        desired_force_ = auto_declare<std::vector<double>>("desired_force", desired_force_);
+        selection_matrix_ = auto_declare<std::vector<double>>("selection_matrix", selection_matrix_);
+
+        S_.setZero();
+        for (std::size_t i = 0; i < NUM_TASK; ++i) {
+            Kp_(i) = p_gains_.at(i);
+            Kd_(i) = d_gains_.at(i);
+            Kpf_(i) = pf_gains_.at(i);
+            h_d_(i) = desired_force_.at(i);
+            S_.diagonal()(i) = selection_matrix_.at(i);
+        }
+
+        auto_declare<bool>("use_force_measurement", false);
     } 
     catch (const std::exception& e) {
         fprintf(stderr, "Exception thrown during init stage (on_init) with message: %s \n", e.what());
@@ -316,24 +275,7 @@ CallbackReturn DirectForceController::on_activate(
     q_kdl_.resize(NUM_JOINTS);
     q_dot_kdl_.resize(NUM_JOINTS);
 
-    Mt_.setIdentity();
-    Mt_ *= 2.0;
-
-    Md_.setIdentity();
-    Md_ *= 1.0;
-
-    KPt_.setIdentity();
-    KPt_ *= (wn_dfc_ * wn_dfc_);   // task-space stiffness (~100 * I)
-
-    KDt_.setIdentity();
-    KDt_ = 2.0 * 0.8 * (KPt_ * Mt_).cwiseSqrt();  // critical damping (~32 * I)
-
-    S_.setZero();
-    S_(2,2) = 1.0;
-
-    h_d_(2) = 5.0;
-
-    z_tilde_.setZero();
+    I_.setIdentity();
 
     // Initialize realtime buffer
     auto xd = std::make_shared<KDL::Frame>();
@@ -345,6 +287,7 @@ CallbackReturn DirectForceController::on_activate(
     auto h_e_ptr = std::make_shared<Vector6d>(h_e);
     rt_force_torque_.writeFromNonRT(h_e_ptr);
     h_e_old_ = Vector6d::Zero();
+    ze_ = Vector6d::Zero();
 
     return CallbackReturn::SUCCESS;
 }

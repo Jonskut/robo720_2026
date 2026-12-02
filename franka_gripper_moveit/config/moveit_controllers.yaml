@@ -5,7 +5,7 @@ moveit_controller_manager: moveit_simple_controller_manager/MoveItSimpleControll
 moveit_simple_controller_manager:
   controller_names:
     - fr3_arm_controller
-    - fr3_hand_controller
+    - hand_controller
 
   fr3_arm_controller:
     type: FollowJointTrajectory
@@ -19,7 +19,7 @@ moveit_simple_controller_manager:
       - fr3_joint7
     action_ns: follow_joint_trajectory
     default: true
-  fr3_hand_controller:
+  hand_controller:
     type: GripperCommand
     joints:
       - fr3_finger_joint1

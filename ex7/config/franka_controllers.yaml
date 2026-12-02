@@ -32,6 +32,27 @@ impedance_controller:
       - velocity
     root_link: "base"
     tip_link: "fr3_link8"
+    p_gains:
+      - 45.0
+      - 45.0
+      - 45.0
+      - 9.0
+      - 9.0
+      - 9.0
+    d_gains:
+      - 30.0
+      - 30.0
+      - 30.0
+      - 6.0
+      - 6.0
+      - 6.0
+    virtual_mass:
+      - 5.0
+      - 5.0
+      - 5.0
+      - 1.0
+      - 1.0
+      - 1.0
 
 admittance_controller:
   ros__parameters:
@@ -50,6 +71,41 @@ admittance_controller:
       - velocity
     root_link: "base"
     tip_link: "fr3_link8"
+    pt_gains:
+      - 25.0
+      - 25.0
+      - 25.0
+      - 2.5
+      - 2.5
+      - 2.5
+    dt_gains:
+      - 10.0
+      - 10.0
+      - 10.0
+      - 3.0
+      - 3.0
+      - 3.0
+    virtual_mass:
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+      - 1.0
+    p_gains:
+      - 80.0
+      - 80.0
+      - 80.0
+      - 40.0
+      - 40.0
+      - 40.0
+    d_gains:
+      - 14.0
+      - 14.0
+      - 14.0
+      - 10.0
+      - 10.0
+      - 10.0
 
 direct_force_controller:
   ros__parameters:
@@ -68,3 +124,40 @@ direct_force_controller:
       - velocity
     root_link: "base"
     tip_link: "fr3_link8"
+    pf_gains:
+      - 0.1
+      - 0.1
+      - 0.1
+      - 0.1
+      - 0.1
+      - 0.1
+    p_gains:
+      - 80.0
+      - 80.0
+      - 80.0
+      - 40.0
+      - 40.0
+      - 40.0
+    d_gains:
+      - 14.0
+      - 14.0
+      - 14.0
+      - 10.0
+      - 10.0
+      - 10.0
+    desired_force:
+      - 0.0
+      - 0.0
+      - -1.0
+      - 0.0
+      - 0.0
+      - 0.0
+    selection_matrix:
+      - 0.0
+      - 0.0
+      - 1.0
+      - 0.0
+      - 0.0
+      - 0.0
+
+    

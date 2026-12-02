@@ -72,20 +72,27 @@ class JointVelocityController : public controller_interface::ChainableController
         std::unique_ptr<Solver> solver_;
 
         // Eigen variables
+        Eigen::Matrix<double, NUM_JOINTS, NUM_JOINTS> M_;
+        Vector7d G_;
+        Vector7d C_;
+        Vector7d q_;
+        Vector7d q_dot_;
         Vector7d qd_dot_; // desired joint velocities
+        Vector7d e_dot_; // velocity error
+        Vector7d u_; // desired joint accelerations
         Vector7d tau_; // torque command
-        
-        // Controller gain
-        double Kd_ = 1.2;
 
         // KDL variables
+        KDL::JntSpaceInertiaMatrix M_kdl_;
+        KDL::JntArray G_kdl_;
+        KDL::JntArray C_kdl_;
         KDL::JntArray q_kdl_;
         KDL::JntArray q_dot_kdl_;
-        KDL::JntSpaceInertiaMatrix M_;
-        KDL::JntArray G_;
-        KDL::JntArray C_;
 
         double elapsed_time_{0.0};
+
+        std::vector<double> d_gains_;
+        Vector7d Kd_;
 
         // Subscriber callback 
         void joint_cmd_callback(const std::shared_ptr<trajectory_msgs::msg::JointTrajectoryPoint> msg);

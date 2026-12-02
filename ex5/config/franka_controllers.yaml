@@ -26,8 +26,8 @@ visual_controller:
       - velocity
     root_link: "fr3_link0"
     tip_link: "fr3_link8"
-    optical_link: "fr3_camera_link_optical" # what could this be for?
-    p_gains:  # you can modify the gains here
+    optical_link: "fr3_camera_link_optical"
+    p_gains:
       - 1.4
       - 1.4
       - 1.4

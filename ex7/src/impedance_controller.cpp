@@ -40,9 +40,12 @@ controller_interface::return_type ImpedanceController::update(
 
     // Current EE pose
     solver_->computeFK(q_kdl_, x_kdl_);
-    
-    // Read the goal pose
+
+    // Read the goal pose and convert it into KDL Frame
     xd_kdl_ = *rt_goal_pose_buffer_.readFromRT()->get();
+
+    // Error in task space
+    xe_kdl_ = KDL::diff(x_kdl_, xd_kdl_);
 
     // Get dynamics parameters and Jacobian
     solver_->compute_dyn_params(q_kdl_, q_dot_kdl_, M_kdl_, G_kdl_, C_kdl_);
@@ -57,6 +60,15 @@ controller_interface::return_type ImpedanceController::update(
     J_dot_ = J_dot_kdl_.data;
     q_ = q_kdl_.data;
     q_dot_ = q_dot_kdl_.data;
+    
+    xe_(0) = xe_kdl_.vel.x(); xe_(1) = xe_kdl_.vel.y(); xe_(2) = xe_kdl_.vel.z();
+    xe_(3) = xe_kdl_.rot.x(); xe_(4) = xe_kdl_.rot.y(); xe_(5) = xe_kdl_.rot.z();
+
+    // Jacobian pseudo-inverse
+    solver_->get_damped_pseudo_inverse(J_, J_pinv_);
+
+    // End effector velocity
+    x_dot_ = J_ * q_dot_;
 
     if (use_force_measurement_.load()) {
         // Read the force measurement
@@ -67,32 +79,16 @@ controller_interface::return_type ImpedanceController::update(
             h_e_ = *rt_force_torque_.readFromRT()->get();
         }
 
-        // Low-pass filter force measurement in sensor frame
+        // Low-pass filter force measurement
         h_e_ = h_e_old_ + 0.8 * (h_e_ - h_e_old_);
         h_e_old_ = h_e_;
 
-        // Transform wrench from sensor frame to base frame using the Adjoint
-        //   [ R   0  ]
-        //   [ p_hat*R  R ]
-        // where p_hat is the skew-symmetric cross-product matrix of the
-        // sensor position expressed in the base frame.
-        KDL::Vector p = x_kdl_.p;
-        Eigen::Matrix<double, 3, 3> p_hat;
-        p_hat << 0, -p.z(), p.y(),
-                 p.z(), 0, -p.x(),
-                -p.y(), p.x(), 0;
-        Eigen::Matrix<double, 3, 3> R;
-        R << x_kdl_.M.data[0], x_kdl_.M.data[1], x_kdl_.M.data[2],
-             x_kdl_.M.data[3], x_kdl_.M.data[4], x_kdl_.M.data[5],
-             x_kdl_.M.data[6], x_kdl_.M.data[7], x_kdl_.M.data[8];
-        Eigen::Matrix<double, 6, 6> Adj;
-        Adj.block<3,3>(0,0) = R;
-        Adj.block<3,3>(0,3).setZero();
-        Adj.block<3,3>(3,0) = p_hat * R;
-        Adj.block<3,3>(3,3) = R;
-
-        h_e_ = Adj * h_e_;
-        
+        // Rotate from sensor frame to base frame
+        auto R = x_kdl_.M.data;
+        Eigen::Matrix3d R_sensor;
+        R_sensor << R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]; 
+        h_e_.head(3) = R_sensor * h_e_.head(3);
+        h_e_.tail(3) = R_sensor * h_e_.tail(3);
     }
     else {
         h_e_ = Vector6d::Zero();
@@ -106,28 +102,12 @@ controller_interface::return_type ImpedanceController::update(
     Eigen::MatrixXd Lambda_inv = J_ * M_inv * J_.transpose();
     Eigen::MatrixXd J_bar = M_inv * J_.transpose() * Lambda_inv.inverse();
     Eigen::MatrixXd N = Eigen::MatrixXd::Identity(NUM_JOINTS, NUM_JOINTS) - J_.transpose() * J_bar.transpose();
-    tau_null_ = N.transpose() * (-0.75 * q_dot_);
+    Vector7d tau_null = N.transpose() * (-0.75 * q_dot_);
 
     // Compute torque command
-    /**
-     * TODO: compute tau_pos_ as the torque command shown on lecture and assignment
-     */
-    // Calculate gains
-    Kp_ = 1.0 * (Md_ * (wn_ * wn_));
-    Kd_ = 1.0 * (2.0 * zeta_ * (Kp_ * Md_).cwiseSqrt());
-    // Calculate position and velocity deltas
-    x_dot_ = J_ * q_dot_;
-    x_dot_tilde_ = -x_dot_;
-    KDL::Twist x_error = KDL::diff(x_kdl_, xd_kdl_);
-    for(int i=0;i<6;++i)
-    {
-        x_tilde_(i) = x_error(i);
-    }
-    // Calculate u and tau
-    solver_->get_damped_pseudo_inverse(J_, J_pinv_);
-    u_ = J_pinv_ * Md_.inverse() * (Md_ * xd_ddot_ + Kd_ * x_dot_tilde_ + Kp_ * x_tilde_ - Md_ * (J_dot_ * q_dot_) - h_e_);
-    tau_pos_ = M_ * u_ + C_ + G_;
-    tau_ = tau_pos_ + tau_null_;
+    u_ = J_pinv_ * Md_inv_ * (Kd_.cwiseProduct(-x_dot_) + Kp_.cwiseProduct(xe_) - 
+         Md_ * J_dot_ * q_dot_ - h_e_);
+    tau_ = M_ * u_ + G_ + C_ + J_.transpose() * h_e_ + tau_null;
 
     // Send torque commands to the hardware command interface
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
@@ -148,6 +128,18 @@ CallbackReturn ImpedanceController::on_init() {
 
         root_link_ = auto_declare<std::string>("root_link", root_link_);
         tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
+
+        p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
+        d_gains_ = auto_declare<std::vector<double>>("d_gains", d_gains_);
+        virtual_mass_ = auto_declare<std::vector<double>>("virtual_mass", virtual_mass_);
+        Vector6d Md_temp;
+        for (std::size_t i = 0; i < NUM_TASK; ++i) {
+            Kp_(i) = p_gains_.at(i);
+            Kd_(i) = d_gains_.at(i);
+            Md_temp(i) = virtual_mass_.at(i);
+        }
+        Md_.diagonal() = Md_temp;
+        Md_inv_.diagonal() = Md_temp.cwiseInverse();
 
         auto_declare<bool>("use_force_measurement", true);
         auto_declare<bool>("use_fake_wrench", false);
@@ -290,9 +282,6 @@ CallbackReturn ImpedanceController::on_activate(
     J_dot_kdl_.resize(NUM_JOINTS);
     q_kdl_.resize(NUM_JOINTS);
     q_dot_kdl_.resize(NUM_JOINTS);
-    W_.setZero();
-    Md_.setIdentity();
-    Md_ = Md_ * 0.2;
 
     // Initialize realtime buffer
     auto xd = std::make_shared<KDL::Frame>();

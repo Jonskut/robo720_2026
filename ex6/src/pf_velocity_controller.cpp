@@ -1,4 +1,4 @@
-#include "ex6/potential_field_controller.hpp"
+#include "ex6/pf_velocity_controller.hpp"
 #include "franka_kdl/robot_constants.hpp"
 #include "franka_kdl/solver.hpp"
 
@@ -21,24 +21,11 @@
 #include <kdl/tree.hpp>
 #include <kdl_parser/kdl_parser.hpp>
 
-#include <joint_limits/joint_limits.hpp>
-#include <joint_limits/joint_limits_urdf.hpp>
 
 namespace ex6 {
 
-double PotentialFieldController::repulsiveAPF(double distance, double distance_prime) {
-    if (distance >= threshold_) {
-        return 0.0;
-    }
 
-    distance = std::max(distance, 0.01);
-
-    return k_
-            * (1.0 / distance - 1.0 / threshold_)
-            * (1.0 / (distance * distance)) * distance_prime;
-}
-
-controller_interface::return_type PotentialFieldController::update(
+controller_interface::return_type PFVelocityController::update(
   const rclcpp::Time& /*time*/,
   const rclcpp::Duration& period) {
     // Update joint states from hardware state interface
@@ -52,132 +39,152 @@ controller_interface::return_type PotentialFieldController::update(
         q_dot_kdl_(i) = velocity_interface_vals_(i);
     }
 
-    // Read the goal pose
+    // Current EE pose
+    solver_->computeFK(q_kdl_, x_kdl_);
+
+    // Read the goal pose and convert it into KDL Frame
     xd_kdl_ = *rt_goal_pose_buffer_.readFromRT()->get();
+
+    // Error in task space
+    xe_kdl_ = KDL::diff(x_kdl_, xd_kdl_);
+
+    // Get dynamics parameters and Jacobian
+    solver_->compute_dyn_params(q_kdl_, q_dot_kdl_, M_kdl_, G_kdl_, C_kdl_);
+    solver_->compute_jac(q_kdl_, J_kdl_);
+
+    // Copy data to Eigen variables for matrix computations
+    M_ = M_kdl_.data;
+    G_ = G_kdl_.data;
+    C_ = C_kdl_.data;
+    J_ = J_kdl_.data;
+    q_ = q_kdl_.data;
+    q_dot_ = q_dot_kdl_.data;
     
-    solver_->computeIK(q_kdl_, xd_kdl_, q_desired_);
-    solver_->compute_gravity_vector(q_kdl_, gravity_);
+    xe_(0) = xe_kdl_.vel.x(); xe_(1) = xe_kdl_.vel.y(); xe_(2) = xe_kdl_.vel.z();
+    xe_(3) = xe_kdl_.rot.x(); xe_(4) = xe_kdl_.rot.y(); xe_(5) = xe_kdl_.rot.z();
 
+    // Jacobian pseudo-inverse
+    solver_->get_damped_pseudo_inverse(J_, J_pinv_);
+
+    // Attractive velocity
+    xd_dot_ = Kp_.cwiseProduct(xe_);
+    q_dot_att_ = J_pinv_ * xd_dot_;
+
+    // Repulsive velocity
+    // Joint limits
+    q_dot_rep_.setZero();
+    double F, D_min, D_max, dD, K;
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
-        tau_att_(i) = gravity_(i) + Kp_ * (q_desired_(i) - q_kdl_(i)) - Kd_ * q_dot_kdl_(i);
-    }
-    tau_rep_ = Vector7d::Zero();
-    for (size_t i = 0; i < NUM_JOINTS; ++i)
-        {
-            double Dmin =
-                std::pow(q_kdl_(i) - joint_min_(i), 2);
+        D_min = pow(q_(i) - joint_mins_.at(i), 2);
+        D_max = pow(q_(i) - joint_maxs_.at(i), 2);
 
-            double Dmax =
-                std::pow(q_kdl_(i) - joint_max_(i), 2);
-
-            double Dmin_prime =
-                2.0 * (q_kdl_(i) - joint_min_(i));
-
-            double Dmax_prime =
-                2.0 * (q_kdl_(i) - joint_max_(i));
-
-            double Fmin = repulsiveAPF(Dmin, Dmin_prime);
-            double Fmax = repulsiveAPF(Dmax, Dmax_prime);
-
-            tau_rep_(i) = Fmin + Fmax;
+        if (D_min <= Q_joint_) {
+            dD = 2 * (q_(i) - joint_mins_.at(i));
+            K = k_rep_ * (1/D_min - 1/Q_joint_) * (1/pow(D_min, 2));
+        }
+        else if (D_max <= Q_joint_) {
+            dD = 2 * (q_(i) - joint_maxs_.at(i));
+            K = k_rep_ * (1/D_max - 1/Q_joint_) * (1/pow(D_max, 2));
+        }
+        else {
+            dD = 0.0;
+            K = 0.0;
         }
 
-    /**
-     * TODO: implement obstacle avoidance with APF
-     */
-    // Read the obstacle info
+        F = K * dD;
+        q_dot_rep_(i) += F;
+    }
+    // Obstacles in task space
     const auto& obstacles = *rt_obstacles_.readFromRT();
-    for (const auto& obs : obstacles) {
-        for (size_t frame_idx = 0; frame_idx < chain_.getNrOfSegments(); ++frame_idx)
-        {
-            KDL::Frame joint_pose;
-            solver_->computeFK(q_kdl_, joint_pose, frame_idx);
-            
-            Eigen::Vector3d p(
-                joint_pose.p.x(),
-                joint_pose.p.y(),
-                joint_pose.p.z());
 
-            Eigen::Vector3d p_obs(obs.position.x, obs.position.y, obs.position.z);
-            
-            KDL::Jacobian J(NUM_JOINTS);
+    // Get the segment numbers of actuated joints
+    std::vector<unsigned int> joint_to_seg;  // joint_to_seg[j] = segment index for joint j's child link
+    for (unsigned int s = 0; s < chain_.getNrOfSegments(); ++s) {
+        if (chain_.getSegment(s).getJoint().getType() != KDL::Joint::None) {
+            joint_to_seg.push_back(s);
+        }
+    }
+    // Add end effector manually, because it is after KDL::Joint::None
+    joint_to_seg.push_back(-1);
+    
+    for (const auto& obs : obstacles){
+        Vector7d F_vec = Vector7d::Zero();
+        Eigen::Vector3d p_obs(obs.position.x, obs.position.y, obs.position.z);
+        
+        // Repulsive force for each joint's frame
+        for (std::size_t i = 0; i < joint_to_seg.size(); ++i) {
+            int seg_nr = joint_to_seg.at(i);
+            KDL::Vector joint_cart_pos;
+            KDL::Jacobian jac_kdl(NUM_JOINTS);
+            solver_->computeFK(q_kdl_, joint_cart_pos, seg_nr);
+            solver_->compute_jac(q_kdl_, jac_kdl, seg_nr);
+            Eigen::Vector3d p(joint_cart_pos.x(), joint_cart_pos.y(), joint_cart_pos.z());
+            Eigen::MatrixXd jac = jac_kdl.data;
 
-            solver_->compute_jac(q_kdl_, J, frame_idx);
-
-            Eigen::Matrix<double,3,NUM_JOINTS> Jp =
-                J.data.topRows(3);
+            Eigen::Vector3d p_err = p - p_obs;
 
             // Spherical obstacle
             if (obs.shape_type == custom_msgs::msg::Obstacle::SPHERE) {
-                // Sphere radius
-                double obs_r = obs.radius;
-                /**
-                * TODO: spherical object avoidance
-                */
-                Eigen::Vector3d diff = p - p_obs;
-                Eigen::Vector3d p_o = p_obs + obs_r * diff.normalized();
-
-                Eigen::Vector3d delta = p - p_o;
-
-                double D = delta.squaredNorm();
-
-                Eigen::RowVector<double,NUM_JOINTS> D_prime = 2.0 * delta.transpose() * Jp;
-
-                for(size_t j = 0; j < NUM_JOINTS; ++j)
-                {
-                    tau_rep_(j) += repulsiveAPF(D, D_prime(j));
+                // D is not mathematically accurate squared distance function,
+                // but we can imagine r^2 here as an addition to Q*:
+                // D <= Q*
+                // p_e^T * p_e - r^2 <= Q*
+                // p_e^T * p_e <= Q* + r^2,
+                // where p_e^T * p_e is squared distance to sphere center
+                double D = p_err.transpose() * p_err - (obs.radius * obs.radius);
+                if (D <= Q_ee_) {
+                    Vector7d dD_vec = 2 * p_err.transpose() * jac.topRows(3);
+                    K = k_rep_ * (1/D - 1/Q_ee_) * (1/(D * D));
+                    F_vec += K * dD_vec;
                 }
-
             }
             // Box obstacle (such as wall)
             else if (obs.shape_type == custom_msgs::msg::Obstacle::BOX) {
+                // Rotate the error vector to box frame (base frame and world frame orientations are identical
+                // so we can use the box's orientation in world frame)
+                Eigen::Quaterniond box_quat(obs.orientation.w, obs.orientation.x, obs.orientation.y, obs.orientation.z);
+                // Normalize the quaternion just in case
+                box_quat.normalize();
+
+                // Convert into rotation matrix
+                Eigen::Matrix3d box_rot = box_quat.toRotationMatrix();
+
+                // p_a = R_ab * p_b, p_b = in world frame, R_ab = rotation from box frame to world frame
+                p_err = box_rot.transpose() * p_err;
+
                 // Box dimensions vector
-                Eigen::Vector3d box_size(obs.box_size.at(0), obs.box_size.at(1), obs.box_size.at(2));
-                /**
-                * TODO: box obstacle avoidance
-                */
-                Eigen::Vector3d half_size = box_size * 0.5;
-            
-                // closest point on box to robot point p
-                Eigen::Vector3d p_o;
-            
-                p_o.x() = std::clamp(
-                p.x(),
-                p_obs.x() - half_size.x(),
-                p_obs.x() + half_size.x());
-            
-                p_o.y() = std::clamp(
-                p.y(),
-                p_obs.y() - half_size.y(),
-                p_obs.y() + half_size.y());
-            
-                p_o.z() = std::clamp(
-                p.z(),
-                p_obs.z() - half_size.z(),
-                p_obs.z() + half_size.z());
-            
-                Eigen::Vector3d diff = p - p_o;
+                Eigen::Vector3d box_r(obs.box_size.at(0)/2, obs.box_size.at(1)/2, obs.box_size.at(2)/2);
 
-                double D = diff.squaredNorm();
+                // Clamped point on box surface from box center towards end effector
+                Eigen::Vector3d p_clamped = p_err.cwiseMax(-box_r).cwiseMin(box_r);
 
-                Eigen::RowVector<double,NUM_JOINTS> D_prime = 2.0 * diff.transpose() * Jp;
+                // Vector from closest surface point EE position
+                Eigen::Vector3d d_local = p_err - p_clamped;
 
-                for(size_t j = 0; j < NUM_JOINTS; ++j)
-                {
-                    tau_rep_(j) += repulsiveAPF(D, D_prime(j));
+                // Rotate back to base/world frame
+                d_local = box_rot * d_local;
+
+                // Squared distance to box surface
+                double D = d_local.transpose() * d_local;
+                if (D <= Q_ee_) {
+                    Vector7d dD_vec = 2 * d_local.transpose() * jac.topRows(3);
+                    K = k_rep_ * (1/D - 1/Q_ee_) * (1/(D * D));
+                    F_vec += K * dD_vec;
                 }
             }
         }
+
+        q_dot_rep_ += F_vec;
     }
 
-    /**
-     * TODO: final torque command
-     */
-    tau_cmd_ = tau_att_ + tau_rep_;
+    // Compute torque command
+    q_dot_cmd_ = q_dot_att_ + q_dot_rep_;
+    u_ = Kd_.cwiseProduct(q_dot_cmd_ - q_dot_);
+    tau_ = M_ * u_ + G_ + C_;
 
-    // Send torque commands to the hardware command interface
+    // Send velocity commands to the hardware command interface
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
-        command_interfaces_[i].set_value(tau_cmd_(i));
+        command_interfaces_[i].set_value(tau_(i));
     }
 
     publish_markers();
@@ -185,7 +192,7 @@ controller_interface::return_type PotentialFieldController::update(
     return controller_interface::return_type::OK;
 }
 
-CallbackReturn PotentialFieldController::on_init() {
+CallbackReturn PFVelocityController::on_init() {
     // Get parameters from franka_controllers.yaml
     try {
         joint_names_ = auto_declare<std::vector<std::string>>("joints", joint_names_);
@@ -196,6 +203,19 @@ CallbackReturn PotentialFieldController::on_init() {
 
         root_link_ = auto_declare<std::string>("root_link", root_link_);
         tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
+
+        p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
+        d_gains_ = auto_declare<std::vector<double>>("d_gains", d_gains_);
+        for (std::size_t i = 0; i < NUM_TASK; ++i) {
+            Kp_(i) = p_gains_.at(i);
+        }
+        for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
+            Kd_(i) = d_gains_.at(i);
+        }
+
+        k_rep_ = auto_declare<double>("k_repulsive", k_rep_);
+        Q_joint_ = pow(auto_declare<double>("Q_joint", Q_joint_), 2);
+        Q_ee_ = pow(auto_declare<double>("Q_ee", Q_ee_), 2);
     } 
     catch (const std::exception& e) {
         fprintf(stderr, "Exception thrown during init stage (on_init) with message: %s \n", e.what());
@@ -206,7 +226,7 @@ CallbackReturn PotentialFieldController::on_init() {
     return CallbackReturn::SUCCESS;
 }
 
-CallbackReturn PotentialFieldController::on_configure(
+CallbackReturn PFVelocityController::on_configure(
   const rclcpp_lifecycle::State& /*previous_state*/) {
     RCLCPP_INFO(get_node()->get_logger(), "Robot configuration started");
 
@@ -237,14 +257,6 @@ CallbackReturn PotentialFieldController::on_configure(
         RCLCPP_INFO(get_node()->get_logger(), "Found robot_description");
     }
 
-    // Resize KDL arrays to match number of joints
-    joint_min_.resize(NUM_JOINTS);
-    joint_max_.resize(NUM_JOINTS);
-    q_kdl_.resize(NUM_JOINTS);
-    q_dot_kdl_.resize(NUM_JOINTS);
-    gravity_.resize(NUM_JOINTS);
-    q_desired_.resize(NUM_JOINTS);
-
     // Get the joint angle limits from the URDF
     for (std::size_t i = 0; i < NUM_JOINTS; i++) {
         urdf::JointConstSharedPtr joint_urdf = urdf.getJoint(joint_names_[i]);
@@ -252,21 +264,8 @@ CallbackReturn PotentialFieldController::on_configure(
             RCLCPP_ERROR(get_node()->get_logger(), "Could not find joint '%s' in urdf", joint_names_[i].c_str());
             return CallbackReturn::ERROR;
         }
-        joint_limits::JointLimits limits;
-
-        if (!joint_limits::getJointLimits(joint_urdf, limits)) {
-            RCLCPP_ERROR(
-                get_node()->get_logger(),
-                "Could not get limits for joint '%s'",
-                joint_names_[i].c_str());
-            return CallbackReturn::ERROR;
-        }
-        else {
-            RCLCPP_INFO(get_node()->get_logger(), "Found joint_limits for joint '%s'",
-            joint_names_[i].c_str());
-        }
-        joint_min_(i) = limits.min_position;
-        joint_max_(i) = limits.max_position;
+        joint_mins_.push_back(joint_urdf->limits->lower);
+        joint_maxs_.push_back(joint_urdf->limits->upper);
     }
 
     // Construct a KDL tree object from the URDF
@@ -293,16 +292,16 @@ CallbackReturn PotentialFieldController::on_configure(
 
     // Create a subscription for the joint command
     goal_pose_subscriber_ = get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
-        "goal_pose", rclcpp::SystemDefaultsQoS(), std::bind(&PotentialFieldController::goal_pose_callback,
+        "goal_pose", rclcpp::SystemDefaultsQoS(), std::bind(&PFVelocityController::goal_pose_callback,
         this, std::placeholders::_1));
 
     init_obstacle_subscriber_ = get_node()->create_subscription<custom_msgs::msg::ObstacleArray>(
-        "obstacles", rclcpp::QoS(1).transient_local(), std::bind(&PotentialFieldController::init_obstacle_callback,
+        "obstacles", rclcpp::QoS(1).transient_local(), std::bind(&PFVelocityController::init_obstacle_callback,
         this, std::placeholders::_1));
 
-    sub_obj_pose_ = get_node()->create_subscription<tf2_msgs::msg::TFMessage>(
+    sub_obj_pose_  = get_node()->create_subscription<tf2_msgs::msg::TFMessage>(
         "world/obstacle_world/pose/info", rclcpp::SystemDefaultsQoS(),
-        std::bind(&PotentialFieldController::object_pose_callback, this, std::placeholders::_1));
+        std::bind(&PFVelocityController::object_pose_callback, this, std::placeholders::_1));
 
     // Publisher
     pub_markers_ = get_node()->create_publisher<visualization_msgs::msg::MarkerArray>("markers", 1000);
@@ -312,7 +311,7 @@ CallbackReturn PotentialFieldController::on_configure(
 }
 
 controller_interface::InterfaceConfiguration
-PotentialFieldController::command_interface_configuration() const {
+PFVelocityController::command_interface_configuration() const {
     controller_interface::InterfaceConfiguration config;
     config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
 
@@ -325,7 +324,7 @@ PotentialFieldController::command_interface_configuration() const {
 }
 
 controller_interface::InterfaceConfiguration
-PotentialFieldController::state_interface_configuration() const {
+PFVelocityController::state_interface_configuration() const {
     controller_interface::InterfaceConfiguration config;
     config.type = controller_interface::interface_configuration_type::INDIVIDUAL;
 
@@ -337,11 +336,15 @@ PotentialFieldController::state_interface_configuration() const {
     return config;
 }
 
-CallbackReturn PotentialFieldController::on_activate(
+CallbackReturn PFVelocityController::on_activate(
   const rclcpp_lifecycle::State& /*previous_state*/) {
     updateJointStates();
     elapsed_time_ = 0.0;
 
+    M_kdl_.resize(NUM_JOINTS);
+    G_kdl_.resize(NUM_JOINTS);
+    C_kdl_.resize(NUM_JOINTS);
+    J_kdl_.resize(NUM_JOINTS);
     q_kdl_.resize(NUM_JOINTS);
     q_dot_kdl_.resize(NUM_JOINTS);
 
@@ -357,7 +360,7 @@ CallbackReturn PotentialFieldController::on_activate(
     return CallbackReturn::SUCCESS;
 }
 
-void PotentialFieldController::updateJointStates() {
+void PFVelocityController::updateJointStates() {
     // Pre-check array size to avoid bounds checking in loop
     if (state_interfaces_.size() != state_interface_types_.size() * NUM_JOINTS) {
         RCLCPP_ERROR(get_node()->get_logger(), "Invalid number of state interfaces");
@@ -392,7 +395,7 @@ void PotentialFieldController::updateJointStates() {
 }
 
 // Joint command subscriber callback
-void PotentialFieldController::goal_pose_callback(const std::shared_ptr<geometry_msgs::msg::PoseStamped> msg) {
+void PFVelocityController::goal_pose_callback(const std::shared_ptr<geometry_msgs::msg::PoseStamped> msg) {
     auto xd = std::make_shared<KDL::Frame>();
 
     xd->p = KDL::Vector(msg->pose.position.x, msg->pose.position.y, msg->pose.position.z);
@@ -402,7 +405,7 @@ void PotentialFieldController::goal_pose_callback(const std::shared_ptr<geometry
     rt_goal_pose_buffer_.writeFromNonRT(xd);
 }
 
-void PotentialFieldController::init_obstacle_callback(const custom_msgs::msg::ObstacleArray msg) {
+void PFVelocityController::init_obstacle_callback(const custom_msgs::msg::ObstacleArray msg) {
     obstacle_map_.clear(); // In case a new scene was loaded, otherwise no new messages will be published
     std::vector<custom_msgs::msg::Obstacle> obs_vec;
     for (auto obs : msg.obstacles) {
@@ -413,7 +416,7 @@ void PotentialFieldController::init_obstacle_callback(const custom_msgs::msg::Ob
     rt_obstacles_.writeFromNonRT(obs_vec);
 }
 
-void PotentialFieldController::object_pose_callback(const tf2_msgs::msg::TFMessage& msg) {
+void PFVelocityController::object_pose_callback(const tf2_msgs::msg::TFMessage& msg) {
     for (geometry_msgs::msg::TransformStamped t : msg.transforms) {
         auto it = obstacle_map_.find(t.child_frame_id);
         if (it != obstacle_map_.end()) {
@@ -434,7 +437,7 @@ void PotentialFieldController::object_pose_callback(const tf2_msgs::msg::TFMessa
     rt_obstacles_.writeFromNonRT(snapshot);
 }
 
-void PotentialFieldController::publish_markers() {
+void PFVelocityController::publish_markers() {
     visualization_msgs::msg::MarkerArray msg;
 
     const auto& obstacles = *rt_obstacles_.readFromRT();
@@ -476,7 +479,7 @@ void PotentialFieldController::publish_markers() {
 }
 
 // Debug print functions to reduce clutter in controller code
-void PotentialFieldController::kdl_chain_error_print() {
+void PFVelocityController::kdl_chain_error_print() {
     RCLCPP_ERROR_STREAM(get_node()->get_logger(), "Failed to get KDL chain from tree: ");
     RCLCPP_ERROR_STREAM(get_node()->get_logger(), "  " << root_link_ << " --> " << tip_link_);
     RCLCPP_ERROR_STREAM(get_node()->get_logger(), "  Tree has " << tree_.getNrOfJoints() << " joints");
@@ -491,7 +494,7 @@ void PotentialFieldController::kdl_chain_error_print() {
     }
 }
 
-void PotentialFieldController::kdl_chain_success_print() {
+void PFVelocityController::kdl_chain_success_print() {
     RCLCPP_INFO(get_node()->get_logger(), "Got kdl chain");
 
     // debug: print kdl tree and kdl chain
@@ -518,5 +521,5 @@ void PotentialFieldController::kdl_chain_success_print() {
 
 }  // namespace ex6
 #include "pluginlib/class_list_macros.hpp"
-PLUGINLIB_EXPORT_CLASS(ex6::PotentialFieldController,
+PLUGINLIB_EXPORT_CLASS(ex6::PFVelocityController,
                        controller_interface::ControllerInterface)

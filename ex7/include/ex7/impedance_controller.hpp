@@ -73,11 +73,12 @@ class ImpedanceController : public controller_interface::ControllerInterface {
         Eigen::Matrix<double, NUM_TASK, NUM_JOINTS> J_dot_;
         Vector7d q_;
         Vector7d q_dot_;
+        Vector6d xe_;  // task space error
+        Vector6d x_dot_;
         Vector6d h_e_;  // external measured forces and torques
         Vector6d h_e_old_;  // for low-pass filtering
+        Vector7d u_;
         Vector7d tau_; // torque command
-        Vector7d tau_pos_;
-        Vector7d tau_null_;
 
         // KDL variables
         KDL::JntSpaceInertiaMatrix M_kdl_;
@@ -89,23 +90,17 @@ class ImpedanceController : public controller_interface::ControllerInterface {
         KDL::JntArray q_dot_kdl_;
         KDL::Frame x_kdl_;
         KDL::Frame xd_kdl_;
-        
-        // ex7 added variables
-        Eigen::Matrix<double, 6, 6> W_;
-        Eigen::Matrix<double, 6, 6> Kp_;
-        Eigen::Matrix<double, 6, 6> Kd_;
-        Vector7d u_;
-        Vector6d xd_ddot_ = Vector6d::Zero();
-        Vector6d x_dot_tilde_;
-        Vector6d x_dot_;
-        Vector6d x_tilde_;
-
-        // ex7 desired params
-        Eigen::Matrix<double, 6, 6> Md_;
-        double wn_ = 3.0;
-        double zeta_ = 0.8;
+        KDL::Twist xe_kdl_;
 
         double elapsed_time_{0.0};
+
+        std::vector<double> p_gains_;
+        std::vector<double> d_gains_;
+        std::vector<double> virtual_mass_;
+        Vector6d Kp_;
+        Vector6d Kd_;
+        Eigen::DiagonalMatrix<double, 6> Md_;
+        Eigen::DiagonalMatrix<double, 6> Md_inv_;
 
         // For writing the parameter on non-RT thread and reading it in RT update() loop
         std::atomic<bool> use_force_measurement_{true};

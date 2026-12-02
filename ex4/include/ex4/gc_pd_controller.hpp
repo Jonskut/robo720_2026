@@ -56,19 +56,25 @@ class GCPDController : public controller_interface::ControllerInterface {
         std::unique_ptr<Solver> solver_;
 
         // Eigen variables
+        Vector7d G_;
+        Vector7d q_;
+        Vector7d q_dot_;
+        Vector7d qd_; // desired joint positions
+        Vector7d e_; // position error
         Vector7d tau_; // torque command
 
-        // Task 1 variables
-        double Kp_ = 1.2;
-        double Kd_ = 1.4;
-
         // KDL variables
+        KDL::JntArray G_kdl_;
         KDL::JntArray q_kdl_;
         KDL::JntArray q_dot_kdl_;
-        KDL::JntArray q_desired_;
-        KDL::JntArray gravity_;
+        KDL::JntArray qd_kdl_;
 
         double elapsed_time_{0.0};
+
+        std::vector<double> p_gains_;
+        std::vector<double> d_gains_;
+        Vector7d Kp_;
+        Vector7d Kd_;
 
         // Subscriber callback 
         void goal_pose_callback(const std::shared_ptr<geometry_msgs::msg::PoseStamped> msg);

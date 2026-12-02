@@ -34,39 +34,23 @@ controller_interface::return_type JointVelocityController::update_and_write_comm
         q_kdl_(i) = position_interface_vals_(i);
         q_dot_kdl_(i) = velocity_interface_vals_(i);
 
-        // Read values from reference interface to the Eigen variable (velocity command)
+        // Read values from reference interface to the Eigen variable
         qd_dot_(i) = reference_interfaces_.at(i);
     }
 
-    // Task 2
-    // Calculate M and h matrices (C and G are parts of h)
-    const int result = solver_->compute_dyn_params(
-        q_kdl_,
-        q_dot_kdl_,
-        M_,
-        G_,
-        C_);
-    
-    if (result < 0) {
-        RCLCPP_ERROR(get_node()->get_logger(),
-                     "Failed to compute dynamics: %d", result);
-        return controller_interface::return_type::ERROR;
-    }
+    // Get dynamics parameters
+    solver_->compute_dyn_params(q_kdl_, q_dot_kdl_, M_kdl_, G_kdl_, C_kdl_);
 
-    // Joint Velocity control loop
-    Vector7d qddot_cmd;
+    // Copy data to Eigen variables for matrix computations
+    M_ = M_kdl_.data;
+    G_ = G_kdl_.data;
+    C_ = C_kdl_.data;
+    q_dot_ = q_dot_kdl_.data;
 
-    for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
-        qddot_cmd(i) = Kd_ * (qd_dot_(i) - q_dot_kdl_(i));
-    }
-
-    for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
-        tau_(i) = G_(i) + C_(i);
-
-        for (std::size_t j = 0; j < NUM_JOINTS; ++j) {
-            tau_(i) = tau_(i) + M_(i, j) * qddot_cmd(j);
-        }
-    }
+    // Compute torque command
+    e_dot_ = qd_dot_ - q_dot_;
+    u_ = Kd_.cwiseProduct(e_dot_);
+    tau_ = M_ * u_ + G_ + C_;
 
     // Send torque commands to the hardware command interface
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
@@ -89,6 +73,11 @@ CallbackReturn JointVelocityController::on_init() {
 
         root_link_ = auto_declare<std::string>("root_link", root_link_);
         tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
+
+        d_gains_ = auto_declare<std::vector<double>>("d_gains", d_gains_);
+        for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
+            Kd_(i) = d_gains_.at(i);
+        }
     } 
     catch (const std::exception& e) {
         fprintf(stderr, "Exception thrown during init stage (on_init) with message: %s \n", e.what());
@@ -196,12 +185,11 @@ CallbackReturn JointVelocityController::on_activate(
     updateJointStates();
     elapsed_time_ = 0.0;
 
+    M_kdl_.resize(NUM_JOINTS);
+    G_kdl_.resize(NUM_JOINTS);
+    C_kdl_.resize(NUM_JOINTS);
     q_kdl_.resize(NUM_JOINTS);
     q_dot_kdl_.resize(NUM_JOINTS);
-
-    M_.resize(NUM_JOINTS);
-    G_.resize(NUM_JOINTS);
-    C_.resize(NUM_JOINTS);
 
     // Initialize realtime buffer
     auto msg = std::make_shared<trajectory_msgs::msg::JointTrajectoryPoint>();

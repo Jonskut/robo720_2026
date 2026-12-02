@@ -41,55 +41,32 @@ controller_interface::return_type TaskSpaceKinematicController::update(
         xd->pose.orientation.x, xd->pose.orientation.y, xd->pose.orientation.z, xd->pose.orientation.w);
     KDL::Frame pose_d(rot_d, pos_d);
 
-    // Task 4
-    // Solve the jacobian and invert it
-    int result = solver_->compute_jac(
-        q_kdl_,
-        jac_,
-        -1);
+    // Forward kinematics
+    solver_->computeFK(q_kdl_, x_kdl_);
+
+    // Jacobian
+    solver_->compute_jac(q_kdl_, J_kdl_);
+
+    // Error in task space
+    xe_kdl_ = KDL::diff(x_kdl_, pose_d);
+
+    // Copy data to Eigen variables for matrix computations
+    q_ = q_kdl_.data;
+    qd_ = qd_kdl_.data;
+    J_ = J_kdl_.data;
+
+    xe_(0) = xe_kdl_.vel.x(); xe_(1) = xe_kdl_.vel.y(); xe_(2) = xe_kdl_.vel.z();
+    xe_(3) = xe_kdl_.rot.x(); xe_(4) = xe_kdl_.rot.y(); xe_(5) = xe_kdl_.rot.z();
     
-    if (result < 0) {
-        RCLCPP_ERROR(get_node()->get_logger(),
-                     "Failed to compute jacobian: %d", result);
-        return controller_interface::return_type::ERROR;
-    }
+    // Desired end effector velocity
+    xd_dot_ = Kp_.cwiseProduct(xe_);
 
-    Eigen::Matrix<double, NUM_TASK, NUM_JOINTS> jac_eigen;
+    // Joint velocity command
+    //q_dot_cmd_ = jac_.completeOrthogonalDecomposition().solve(xd_dot_); // = J^(-1) * xd_dot
+    solver_->get_damped_pseudo_inverse(J_, J_pinv_);  // jacobian damped pseudo-inverse for robustness
+    q_dot_cmd_ = J_pinv_ * xd_dot_;
 
-    for (std::size_t row = 0; row < NUM_TASK; ++row) {
-        for (std::size_t column = 0; column < NUM_JOINTS; ++column) {
-            jac_eigen(row, column) = jac_.data(row, column);
-        }
-    }
-
-    solver_->get_damped_pseudo_inverse(jac_eigen, jac_pinv_);
-
-    // Solve the forward kinematics
-    result = solver_->computeFK(
-        q_kdl_,
-        pose_e_);
-    
-    if (result < 0) {
-        RCLCPP_ERROR(get_node()->get_logger(),
-                     "Failed to compute forward kinematics: %d", result);
-        return controller_interface::return_type::ERROR;
-    }
-
-    // Modify pose error
-    const KDL::Twist pose_error = KDL::diff(pose_e_, pose_d);
-
-    Vector6d pose_error_eigen;
-    pose_error_eigen << pose_error.vel.x(),
-                        pose_error.vel.y(),
-                        pose_error.vel.z(),
-                        pose_error.rot.x(),
-                        pose_error.rot.y(),
-                        pose_error.rot.z();
-   
-    // Velocity command
-    q_dot_cmd_ = Kp_ * jac_pinv_ * pose_error_eigen;
-
-    // Send velocity commands to the low-level controller
+    // Send velocity commands to the hardware command interface
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
         command_interfaces_[i].set_value(q_dot_cmd_(i));
     }
@@ -110,6 +87,11 @@ CallbackReturn TaskSpaceKinematicController::on_init() {
 
         root_link_ = auto_declare<std::string>("root_link", root_link_);
         tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
+
+        p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
+        for (std::size_t i = 0; i < p_gains_.size(); ++i) {
+            Kp_(i) = p_gains_.at(i);
+        }
     } 
     catch (const std::exception& e) {
         fprintf(stderr, "Exception thrown during init stage (on_init) with message: %s \n", e.what());
@@ -173,7 +155,7 @@ CallbackReturn TaskSpaceKinematicController::on_configure(
     // Create a Solver instance
     solver_.reset(new Solver(chain_));
 
-    // Create a subscription for the goal pose
+    // Create a subscription for the joint command
     goal_pose_subscriber_ = get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
         "goal_pose", rclcpp::SystemDefaultsQoS(), std::bind(&TaskSpaceKinematicController::goal_pose_callback,
         this, std::placeholders::_1));
@@ -215,7 +197,8 @@ CallbackReturn TaskSpaceKinematicController::on_activate(
     elapsed_time_ = 0.0;
 
     q_kdl_.resize(NUM_JOINTS);
-    jac_.resize(NUM_JOINTS);
+    qd_kdl_.resize(NUM_JOINTS);
+    J_kdl_.resize(NUM_JOINTS);
 
     // Initialize realtime buffer
     auto msg = std::make_shared<geometry_msgs::msg::PoseStamped>();

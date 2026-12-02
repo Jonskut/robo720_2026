@@ -41,44 +41,18 @@ controller_interface::return_type JointSpaceKinematicController::update(
         xd->pose.orientation.x, xd->pose.orientation.y, xd->pose.orientation.z, xd->pose.orientation.w);
     KDL::Frame pose_d(rot_d, pos_d);
 
-    // Task 3
-    // Solve the inverse kinematics
-    const int result = solver_->computeIK(
-        q_kdl_,
-        pose_d,
-        qd_
-    );
+    // Inverse kinematics
+    solver_->computeIK(q_kdl_, pose_d, qd_kdl_);
 
-    if (result < 0) {
-        RCLCPP_ERROR(get_node()->get_logger(),
-                    "Failed to compute inverse kinematics: %d", result);
-        return controller_interface::return_type::ERROR;
-    }
+    // Copy data to Eigen variables for matrix computations
+    q_ = q_kdl_.data;
+    qd_ = qd_kdl_.data;
 
-    for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
-        q_dot_cmd_(i) = Kp * (qd_(i) - q_kdl_(i));
-    }
+    // Compute velocity command
+    e_ = qd_ - q_;
+    q_dot_cmd_ = Kp_.cwiseProduct(e_);
 
-    //Get the desired joint values
-    KDL::JntArray q_d_kdl = KDL::JntArray(NUM_JOINTS);
-    solver_->computeIK(q_kdl_, pose_d, q_d_kdl);
-
-    //KDL to Eigen conversion
-    Eigen::Vector<double, NUM_JOINTS> q;
-    Eigen::Vector<double, NUM_JOINTS> q_d;
-
-    for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
-        q(i) = q_kdl_(i);
-        q_d(i) = q_d_kdl(i);
-
-    }
-
-    //Defining the gain (of course, if they can be fetched from e.g. a yaml file, it would be better)
-    double Kp_ = 2;
-
-    q_dot_cmd_ = Kp_ * (q_d - q);
-
-    // Send velocity commands to the low-level controller
+    // Send velocity commands to the hardware command interface
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
         command_interfaces_[i].set_value(q_dot_cmd_(i));
     }
@@ -99,6 +73,11 @@ CallbackReturn JointSpaceKinematicController::on_init() {
 
         root_link_ = auto_declare<std::string>("root_link", root_link_);
         tip_link_ = auto_declare<std::string>("tip_link", tip_link_);
+
+        p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
+        for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
+            Kp_(i) = p_gains_.at(i);
+        }
     } 
     catch (const std::exception& e) {
         fprintf(stderr, "Exception thrown during init stage (on_init) with message: %s \n", e.what());
@@ -162,7 +141,7 @@ CallbackReturn JointSpaceKinematicController::on_configure(
     // Create a Solver instance
     solver_.reset(new Solver(chain_));
 
-    // Create a subscription for the goal pose
+    // Create a subscription for the joint command
     goal_pose_subscriber_ = get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
         "goal_pose", rclcpp::SystemDefaultsQoS(), std::bind(&JointSpaceKinematicController::goal_pose_callback,
         this, std::placeholders::_1));
@@ -204,7 +183,7 @@ CallbackReturn JointSpaceKinematicController::on_activate(
     elapsed_time_ = 0.0;
 
     q_kdl_.resize(NUM_JOINTS);
-    qd_.resize(NUM_JOINTS);
+    qd_kdl_.resize(NUM_JOINTS);
 
     // Initialize realtime buffer
     auto msg = std::make_shared<geometry_msgs::msg::PoseStamped>();

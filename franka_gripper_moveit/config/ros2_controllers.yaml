@@ -7,7 +7,7 @@ controller_manager:
       type: joint_trajectory_controller/JointTrajectoryController
 
 
-    fr3_hand_controller:
+    hand_controller:
       type: position_controllers/GripperActionController
 
 
@@ -29,6 +29,6 @@ fr3_arm_controller:
     state_interfaces:
       - position
       - velocity
-fr3_hand_controller:
+hand_controller:
   ros__parameters:
     joint: fr3_finger_joint1

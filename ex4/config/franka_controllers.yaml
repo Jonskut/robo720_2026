@@ -39,6 +39,22 @@ gc_pd_controller:
     state_interfaces:
       - position
       - velocity
+    p_gains:  # w_c = 4.0
+      - 16.0
+      - 16.0
+      - 16.0
+      - 16.0
+      - 16.0
+      - 16.0
+      - 16.0
+    d_gains:  # zeta = 1.0
+      - 8.0
+      - 8.0
+      - 8.0
+      - 8.0
+      - 8.0
+      - 8.0
+      - 8.0
 
 joint_velocity_controller:
   ros__parameters:
@@ -57,6 +73,14 @@ joint_velocity_controller:
       - velocity
     reference_interfaces:
       - velocity
+    d_gains:  # w_c = 4.0, zeta = 1.0
+      - 8.0
+      - 8.0
+      - 8.0
+      - 8.0
+      - 8.0
+      - 8.0
+      - 8.0
 
 joint_space_kinematic_controller:
   ros__parameters:
@@ -73,6 +97,14 @@ joint_space_kinematic_controller:
       - velocity
     state_interfaces:
       - position
+    p_gains:  # Due to cascaded controller, we have Kd * Kp = w_c^2
+      - 2.0   # We get w_c = 4.0 when K_p = 2.0 and K_d = 8.0
+      - 2.0
+      - 2.0
+      - 2.0
+      - 2.0
+      - 2.0
+      - 2.0
 
 task_space_kinematic_controller:
   ros__parameters:
@@ -89,3 +121,10 @@ task_space_kinematic_controller:
       - velocity
     state_interfaces:
       - position
+    p_gains:
+      - 2.0
+      - 2.0
+      - 2.0
+      - 2.0
+      - 2.0
+      - 2.0

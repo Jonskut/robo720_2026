@@ -58,15 +58,19 @@ class JointSpaceKinematicController : public controller_interface::ControllerInt
         std::unique_ptr<Solver> solver_;
 
         // Eigen variables
+        Vector7d q_;
+        Vector7d qd_; // desired joint positions
+        Vector7d e_; // position error
         Vector7d q_dot_cmd_; // velocity commands
 
         // KDL variables
         KDL::JntArray q_kdl_;
-        KDL::JntArray qd_;
-
-        double Kp = 1.2;
+        KDL::JntArray qd_kdl_;
 
         double elapsed_time_{0.0};
+
+        std::vector<double> p_gains_;
+        Vector7d Kp_;
 
         // Subscriber callback 
         void goal_pose_callback(const std::shared_ptr<geometry_msgs::msg::PoseStamped> msg);

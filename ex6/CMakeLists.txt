@@ -21,9 +21,6 @@ find_package(realtime_tools REQUIRED)
 find_package(urdf REQUIRED)
 find_package(pluginlib REQUIRED)
 
-# EX6 added
-find_package(joint_limits REQUIRED)
-
 # Eigen + KDL
 find_package(Eigen3 REQUIRED)
 find_package(orocos_kdl_vendor REQUIRED)
@@ -41,7 +38,8 @@ find_package(custom_msgs REQUIRED)
 
 # Add source files
 add_library(${PROJECT_NAME} SHARED
-  src/potential_field_controller.cpp
+  src/pf_velocity_controller.cpp
+  src/pf_effort_controller.cpp
 )
 
 # Header files
@@ -61,7 +59,6 @@ ament_target_dependencies(${PROJECT_NAME}
   kdl_parser
   franka_kdl
   custom_msgs
-  joint_limits
 )
 
 install(TARGETS ${PROJECT_NAME}

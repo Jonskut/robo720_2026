@@ -6,9 +6,9 @@ moveit_setup_assistant_config:
   srdf:
     relative_path: config/fr3.srdf
   package_settings:
-    author_name: Jonatan Tevaniemi
-    author_email: jonatan.tevaniemi@tuni.fi
-    generated_timestamp: 1788018349
+    author_name: Juuso Järvenpää
+    author_email: juuso.s.jarvenpaa@tuni.fi
+    generated_timestamp: 1787324438
   control_xacro:
     command:
       - position

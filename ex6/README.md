@@ -16,10 +16,16 @@ source install/setup.bash
 
 ## Launch setup
 
-To launch the Gazebo simulation and controller, run:
+To launch the potential field velocity controller, run:
 
 ```bash
 ros2 launch ex6 robot.launch.py
+```
+
+To launch the potential field effort controller, run:
+
+```bash
+ros2 launch ex6 robot.launch.py controller_name:="pf_effort_controller"
 ```
 
 You can publish goal poses for the controller with goal_pose_publisher.py. Open a new terminal and run:

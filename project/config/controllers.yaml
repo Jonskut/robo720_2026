@@ -28,6 +28,7 @@ direct_force_controller:
     visual_servo_enabled: true
     camera_link: fr3_camera_link_optical
     marker_offset_z: 0.40
+    marker_offset_y: -0.10
     patting_enabled: true
     pat_contact_offset: 0.12
     pat_contact_force: 10.0

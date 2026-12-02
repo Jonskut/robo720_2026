@@ -167,7 +167,7 @@ controller_interface::return_type DirectForceController::update(
                 case PatPhase::APPROACHING: {
                     target_offset = marker_offset_z_;
                     const KDL::Vector overhead_position = last_marker_pose_.p +
-                        KDL::Vector(0.0, 0.0, marker_offset_z_);
+                        KDL::Vector(0.0, marker_offset_y_, marker_offset_z_);
                     if ((overhead_position - x_kdl_.p).Norm() < 0.04) {
                         pat_settled_time_ += dt;
                     } else {
@@ -267,7 +267,7 @@ controller_interface::return_type DirectForceController::update(
             (!patting_enabled_ || pat_phase_ == PatPhase::SEARCHING ||
              pat_phase_ == PatPhase::ABORTED);
         const KDL::Vector desired_position = hold_current_pose ?
-            x_kdl_.p : last_marker_pose_.p + KDL::Vector(0.0, 0.0, target_offset);
+            x_kdl_.p : last_marker_pose_.p + KDL::Vector(0.0, marker_offset_y_, target_offset);
         if (!visual_servo_target_initialized_) {
             visual_servo_target_position_ = x_kdl_.p;
             visual_servo_target_initialized_ = true;
@@ -524,6 +524,7 @@ CallbackReturn DirectForceController::on_init() {
         obstacle_avoidance_enabled_ = auto_declare<bool>("obstacle_avoidance_enabled", false);
         patting_enabled_ = auto_declare<bool>("patting_enabled", false);
         marker_offset_z_ = auto_declare<double>("marker_offset_z", 0.4);
+        marker_offset_y_ = auto_declare<double>("marker_offset_y", -0.1);
         pat_contact_offset_ = auto_declare<double>("pat_contact_offset", 0.12);
         pat_contact_force_ = auto_declare<double>("pat_contact_force", 10.0);
         pat_max_force_ = auto_declare<double>("pat_max_force", 12.0);
@@ -533,6 +534,7 @@ CallbackReturn DirectForceController::on_init() {
         max_obstacle_torque_ = auto_declare<double>("max_obstacle_torque", 10.0);
 
         if (!std::isfinite(marker_offset_z_) || marker_offset_z_ <= 0.0 ||
+            !std::isfinite(marker_offset_y_) ||
             !std::isfinite(pat_contact_offset_) || pat_contact_offset_ <= 0.0 ||
             pat_contact_offset_ >= marker_offset_z_ ||
             !std::isfinite(pat_contact_force_) || pat_contact_force_ <= 0.0 ||

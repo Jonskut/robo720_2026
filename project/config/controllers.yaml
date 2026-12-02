@@ -29,7 +29,7 @@ direct_force_controller:
     camera_link: fr3_camera_link_optical
     marker_offset_z: 0.40
     patting_enabled: true
-    pat_contact_offset: 0.11
+    pat_contact_offset: 0.12
     pat_contact_force: 10.0
     pat_max_force: 12.0
     obstacle_avoidance_enabled: false

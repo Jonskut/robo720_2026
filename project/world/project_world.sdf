@@ -150,6 +150,13 @@
             </cylinder>
           </geometry>
           <surface>
+            <contact>
+              <ode>
+                <kp>100000</kp>
+                <kd>100</kd>
+                <max_vel>0.01</max_vel>
+              </ode>
+            </contact>
             <friction>
               <ode>
                 <mu>1</mu>

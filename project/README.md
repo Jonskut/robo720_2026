@@ -21,28 +21,34 @@ ros2 launch project robot.launch.py
 The controller holds the configured observation pose until it detects marker
 ID 0, then tracks 0.40 m above the measured marker pose, matching the exercise 5
 visual-servo clearance. The single head is centered on the conveyor. The project
-camera uses the exercise 5 settings: an 80-degree horizontal field of view at
-640x480 resolution and a 0.12 m lateral wrist mount offset to clear the force
-sensor. The detector uses the measured 0.1071 m marker width.
+camera uses a 120-degree horizontal field of view at 960x720 resolution and a
+0.12 m lateral wrist mount offset to clear the force sensor. The wider view
+keeps the marker in frame as the wrist approaches. The detector uses the
+measured 0.1071 m marker width.
 Joint 1 starts at 0 radians to match the exercise 5 arm-base yaw.
 During visual servoing, the controller holds a fixed downward-facing tool
 orientation so marker rotation cannot tilt the end effector. Patting uses a
-4-second descent to a 0.11 m contact offset and a 2-second retreat. The offset
-matches the distance from the controller's link-8 target frame to the bottom of
-the tool ball. Force feedback uses a damped admittance. The task-space tracking
-loop uses a 4 rad/s natural frequency with critical damping; force-admittance
-settings remain unchanged. The desired contact force is 10 N for 0.5 seconds;
-if measured force exceeds 12 N, the pat is aborted and the controller retreats
-to hover. The head's collision cylinder matches its visible 0.2 m radius and
-mass. Marker poses are smoothed; single position jumps over 0.08 m are
+4-second descent to a 0.12 m stand-off and a 2-second retreat. Contact force
+correction is applied only during contact and limited to 1 mm/s to
+avoid impact spikes. Force feedback uses a damped admittance; the head collider
+uses compliant ODE contact settings for stable force feedback. The controller
+holds 10 N within a 1 N tolerance for 0.5 seconds, then retreats. If it cannot
+reach the force target within 40 seconds, it logs a warning and retreats; if
+measured force exceeds 12 N, it aborts and retreats immediately. The task-space
+tracking loop uses critical damping at 4 rad/s, increasing to 8 rad/s during
+contact to track the compliant force target. The head's collision cylinder
+matches its visible 0.2 m radius and mass. Marker poses are smoothed; single
+position jumps over 0.08 m are
 rejected, but the filter re-baselines after five consecutive jumps or tracking
-reacquisition. The detector uses a one-frame image queue to avoid acting on
-stale frames. The commanded visual target is limited to 0.15 m/s. If tracking
-is stale for 0.5 seconds during approach, waiting, descent, or contact, the arm
-returns to the last known hover position and holds there until the marker is
-reacquired. The null-space controller uses a damped solve near singular
-configurations, and commanded joint torques are capped at the FR3 effort
-limits. The force-based reference offset is bounded.
+reacquisition. The detector uses tuned adaptive thresholding and a one-frame
+image queue to avoid missed and stale frames. The commanded visual target is
+limited to 0.15 m/s. Brief tag occlusion by the wrist tool is tolerated using
+the last measured pose; if tracking is stale for 6 seconds during approach,
+waiting, or descent, the arm returns to the last known hover position and holds
+there until the marker is reacquired. During contact, it continues using the
+last measured marker pose. The null-space controller uses a damped solve near
+singular configurations, and commanded joint torques are capped at the FR3
+effort limits. The force-based reference offset is bounded.
 
 The conveyor oscillates over a 0.02 m amplitude with a 60-second period to keep
 the centered target movement small and slow. Obstacle-avoidance code remains in

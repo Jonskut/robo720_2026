@@ -158,7 +158,7 @@ class DirectForceController : public controller_interface::ControllerInterface {
         bool obstacle_avoidance_enabled_{false};
         bool patting_enabled_{false};
         double marker_offset_z_{0.25};
-        double pat_contact_offset_{0.11};
+        double pat_contact_offset_{0.12};
         double pat_contact_force_{10.0};
         double pat_max_force_{12.0};
         double obstacle_influence_distance_{0.20};
@@ -177,6 +177,7 @@ class DirectForceController : public controller_interface::ControllerInterface {
         double pat_phase_start_{0.0};
         double pat_settled_time_{0.0};
         double pat_contact_peak_force_{0.0};
+        double pat_contact_force_settled_time_{0.0};
         double pat_current_offset_{0.25};
         double pat_retreat_start_offset_{0.25};
 

@@ -28,7 +28,7 @@
 
 namespace project {
 
-constexpr std::int64_t kMarkerTimeoutNs = 500000000LL;
+constexpr std::int64_t kMarkerTimeoutNs = 6000000000LL;
 
 
 controller_interface::return_type DirectForceController::update(
@@ -137,7 +137,8 @@ controller_interface::return_type DirectForceController::update(
             constexpr double kSettleDuration = 0.25;
             constexpr double kWaitDuration = 0.5;
             constexpr double kDescendDuration = 4.0;
-            constexpr double kContactDuration = 0.5;
+            constexpr double kContactTimeout = 40.0;
+            constexpr double kForceHoldDuration = 0.5;
             constexpr double kRetreatDuration = 2.0;
 
             h_d_.setZero();
@@ -150,8 +151,7 @@ controller_interface::return_type DirectForceController::update(
             } else if (!marker_fresh &&
                        (pat_phase_ == PatPhase::APPROACHING ||
                         pat_phase_ == PatPhase::WAITING ||
-                        pat_phase_ == PatPhase::DESCENDING ||
-                        pat_phase_ == PatPhase::CONTACT)) {
+                        pat_phase_ == PatPhase::DESCENDING)) {
                 pat_phase_ = PatPhase::RETREATING;
                 pat_phase_start_ = elapsed_time_;
                 pat_retreat_start_offset_ = pat_current_offset_;
@@ -199,21 +199,45 @@ controller_interface::return_type DirectForceController::update(
                         pat_phase_ = PatPhase::CONTACT;
                         pat_phase_start_ = elapsed_time_;
                         pat_contact_peak_force_ = 0.0;
+                        pat_contact_force_settled_time_ = 0.0;
+                        h_d_(2) = -pat_contact_force_;
                         RCLCPP_INFO(get_node()->get_logger(), "Pat cycle: contact phase");
                     }
                     break;
                 }
                 case PatPhase::CONTACT:
                     target_offset = pat_contact_offset_;
-                    h_d_(2) = pat_contact_force_;
-                    if (elapsed_time_ - pat_phase_start_ >= kContactDuration) {
+                    h_d_(2) = -pat_contact_force_;
+                    if (pat_contact_force_settled_time_ >= kForceHoldDuration ||
+                        elapsed_time_ - pat_phase_start_ >= kContactTimeout) {
+                        const bool force_target_reached =
+                            pat_contact_force_settled_time_ >= kForceHoldDuration;
                         pat_phase_ = PatPhase::RETREATING;
                         pat_phase_start_ = elapsed_time_;
                         pat_retreat_start_offset_ = pat_contact_offset_;
-                        RCLCPP_INFO(
-                            get_node()->get_logger(),
-                            "Pat cycle: retreating after contact; peak measured force %.2f N",
-                            pat_contact_peak_force_);
+                        h_d_.setZero();
+                        if (force_target_reached) {
+                            RCLCPP_INFO(
+                                get_node()->get_logger(),
+                                "Pat cycle: force target held; peak measured force %.2f N; "
+                                "EE z %.3f m, reference z %.3f m, marker z %.3f m",
+                                pat_contact_peak_force_,
+                                x_kdl_.p.z(),
+                                Tg_.p.z(),
+                                last_marker_pose_.p.z());
+                        } else {
+                            RCLCPP_WARN(
+                                get_node()->get_logger(),
+                                "Pat cycle: force target not reached within %.1f s; "
+                                "measured base Z force %.2f N; peak force %.2f N; "
+                                "EE z %.3f m, reference z %.3f m, marker z %.3f m; retreating",
+                                kContactTimeout,
+                                h_e_(2),
+                                pat_contact_peak_force_,
+                                x_kdl_.p.z(),
+                                Tg_.p.z(),
+                                last_marker_pose_.p.z());
+                        }
                     }
                     break;
                 case PatPhase::RETREATING: {
@@ -302,12 +326,19 @@ controller_interface::return_type DirectForceController::update(
         Adj.block<3,3>(3,3) = R;
 
         h_e_ = Adj * h_e_;
-        Kp_ = 1.0 * Md_ * (wn_ * wn_);
+        const double task_frequency =
+            patting_enabled_ && pat_phase_ == PatPhase::CONTACT ? 8.0 : wn_;
+        Kp_ = Md_ * (task_frequency * task_frequency);
         Kd_ = 1.0 * (2.0 * zeta_ * (Kp_ * Md_).cwiseSqrt());
 
         const double measured_force = h_e_.head<3>().norm();
         if (patting_enabled_ && pat_phase_ == PatPhase::CONTACT) {
             pat_contact_peak_force_ = std::max(pat_contact_peak_force_, measured_force);
+            if (std::abs(h_e_(2) - h_d_(2)) <= 1.0) {
+                pat_contact_force_settled_time_ += dt;
+            } else {
+                pat_contact_force_settled_time_ = 0.0;
+            }
         }
         if (patting_enabled_ && !pat_force_abort_ &&
             measured_force > pat_max_force_) {
@@ -335,44 +366,40 @@ controller_interface::return_type DirectForceController::update(
                 pat_max_force_);
         }
 
-        const Vector6d force_error = h_e_ - h_d_;
-        const Vector6d z_acceleration =
-            Mt_.ldlt().solve(force_error - KDt_ * z_dot_tilde_ - KPt_ * z_tilde_);
-        z_dot_tilde_ += z_acceleration * dt;
-        for (int i = 0; i < 6; ++i) {
-            z_dot_tilde_(i) = std::clamp(z_dot_tilde_(i), -0.1, 0.1);
-        }
-        z_tilde_ += z_dot_tilde_ * dt;
-
-        // Clamp the compliant offset so the reference cannot run away
-        const double z_limit = 0.05;  // 5 cm / 5 rad maximum offset from the goal
-        for (int i = 0; i < 6; ++i) {
-            z_tilde_(i) = std::clamp(z_tilde_(i), -z_limit, z_limit);
-            if (std::abs(z_tilde_(i)) == z_limit &&
-                z_tilde_(i) * z_dot_tilde_(i) > 0.0) {
-                z_dot_tilde_(i) = 0.0;
-            }
-        }
-        if (patting_enabled_ && pat_phase_ == PatPhase::RETREATING) {
-            const double recovery = std::exp(-dt / 0.4);
-            z_tilde_(2) *= recovery;
-            z_dot_tilde_(2) *= recovery;
-        } else if (patting_enabled_ && pat_phase_ == PatPhase::ABORTED) {
+        if (patting_enabled_ && pat_phase_ != PatPhase::CONTACT) {
             z_tilde_.setZero();
             z_dot_tilde_.setZero();
+        } else {
+            const Vector6d force_error =
+                patting_enabled_ && pat_phase_ == PatPhase::CONTACT ?
+                    h_d_ - h_e_ : h_e_ - h_d_;
+            const Vector6d z_acceleration =
+                Mt_.ldlt().solve(force_error - KDt_ * z_dot_tilde_ - KPt_ * z_tilde_);
+            z_dot_tilde_ += z_acceleration * dt;
+            for (int i = 0; i < 6; ++i) {
+                const double max_velocity =
+                    patting_enabled_ && i == 2 ? 0.001 : 0.1;
+                z_dot_tilde_(i) =
+                    std::clamp(z_dot_tilde_(i), -max_velocity, max_velocity);
+            }
+            z_tilde_ += z_dot_tilde_ * dt;
+
+            // Clamp the compliant offset so the reference cannot run away
+            const double z_limit = 0.05;  // 5 cm / 5 rad maximum offset from the goal
+            for (int i = 0; i < 6; ++i) {
+                z_tilde_(i) = std::clamp(z_tilde_(i), -z_limit, z_limit);
+                if (std::abs(z_tilde_(i)) == z_limit &&
+                    z_tilde_(i) * z_dot_tilde_(i) > 0.0) {
+                    z_dot_tilde_(i) = 0.0;
+                }
+            }
         }
 
         Vector6d z_selected = S_ * z_tilde_;
     
         KDL::Twist z_twist(
-            KDL::Vector(
-                z_selected(0),
-                z_selected(1),
-                z_selected(2)),
-            KDL::Vector(
-                z_selected(3),
-                z_selected(4),
-                z_selected(5)));
+            KDL::Vector(z_selected(0), z_selected(1), z_selected(2)),
+            KDL::Vector(z_selected(3), z_selected(4), z_selected(5)));
 
         Tg_ = KDL::addDelta(xd_kdl_,
                             z_twist,
@@ -497,7 +524,7 @@ CallbackReturn DirectForceController::on_init() {
         obstacle_avoidance_enabled_ = auto_declare<bool>("obstacle_avoidance_enabled", false);
         patting_enabled_ = auto_declare<bool>("patting_enabled", false);
         marker_offset_z_ = auto_declare<double>("marker_offset_z", 0.4);
-        pat_contact_offset_ = auto_declare<double>("pat_contact_offset", 0.11);
+        pat_contact_offset_ = auto_declare<double>("pat_contact_offset", 0.12);
         pat_contact_force_ = auto_declare<double>("pat_contact_force", 10.0);
         pat_max_force_ = auto_declare<double>("pat_max_force", 12.0);
         obstacle_influence_distance_ =
@@ -711,6 +738,7 @@ CallbackReturn DirectForceController::on_activate(
         pat_phase_start_ = 0.0;
         pat_settled_time_ = 0.0;
         pat_contact_peak_force_ = 0.0;
+        pat_contact_force_settled_time_ = 0.0;
         pat_current_offset_ = marker_offset_z_;
         pat_retreat_start_offset_ = marker_offset_z_;
     }

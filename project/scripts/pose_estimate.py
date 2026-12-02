@@ -44,6 +44,7 @@ class ArucoView(Node):
         except AttributeError:
             self.detector_params = cv2.aruco.DetectorParameters_create()
         self.detector_params.minMarkerPerimeterRate = 0.015
+        self.detector_params.adaptiveThreshConstant = 10
         self.detector_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
 
         # intrinsics

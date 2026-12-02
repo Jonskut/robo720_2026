@@ -30,8 +30,8 @@ direct_force_controller:
     marker_offset_z: 0.40
     patting_enabled: true
     pat_contact_offset: 0.11
-    pat_contact_force: 1.5
-    pat_max_force: 6.0
+    pat_contact_force: 10.0
+    pat_max_force: 12.0
     obstacle_avoidance_enabled: false
     obstacle_influence_distance: 0.20
     obstacle_repulsion_gain: 10.0

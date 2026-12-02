@@ -4,6 +4,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import Image, CameraInfo
 from std_msgs.msg import Float64MultiArray
 from cv_bridge import CvBridge
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 class ArucoView(Node):
     def __init__(self):
@@ -14,12 +15,14 @@ class ArucoView(Node):
         self.declare_parameter('dictionary', 'DICT_4X4_50')
         self.declare_parameter('marker_id', 0)
         self.declare_parameter('marker_length_m', 0.15)
+        self.declare_parameter('show_image', True)
 
         it = self.get_parameter('image_topic').value
         ct = self.get_parameter('camera_info_topic').value
         dict_name = self.get_parameter('dictionary').value
         self.want_id = int(self.get_parameter('marker_id').value)
         self.mlen = float(self.get_parameter('marker_length_m').value)
+        self.show_image = bool(self.get_parameter('show_image').value)
 
         self.rvec = None
         self.tvec = None
@@ -40,14 +43,18 @@ class ArucoView(Node):
             self.detector_params = cv2.aruco.DetectorParameters()
         except AttributeError:
             self.detector_params = cv2.aruco.DetectorParameters_create()
+        self.detector_params.minMarkerPerimeterRate = 0.015
+        self.detector_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
 
         # intrinsics
         self.K = None; self.D = None
         self.bridge = CvBridge()
         self.create_subscription(CameraInfo, ct, self.on_info, 1)
-        self.create_subscription(Image, it, self.on_img, 10)
+        image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Image, it, self.on_img, image_qos)
 
-        cv2.namedWindow('aruco', cv2.WINDOW_NORMAL)
+        if self.show_image:
+            cv2.namedWindow('aruco', cv2.WINDOW_NORMAL)
         self.get_logger().info('aruco_view running - press q/Esc to quit')
 
     def publish_marker_pose(self):
@@ -126,14 +133,17 @@ class ArucoView(Node):
 
         self.publish_marker_pose()
 
-        cv2.imshow('aruco', img)
-        if cv2.waitKey(1) & 0xFF in (ord('q'), 27):
-            rclpy.shutdown()
+        if self.show_image:
+            cv2.imshow('aruco', img)
+            if cv2.waitKey(1) & 0xFF in (ord('q'), 27):
+                rclpy.shutdown()
 
 def main():
     rclpy.init()
-    rclpy.spin(ArucoView())
-    cv2.destroyAllWindows()
+    node = ArucoView()
+    rclpy.spin(node)
+    if node.show_image:
+        cv2.destroyAllWindows()
 
 if __name__ == '__main__':
     main()

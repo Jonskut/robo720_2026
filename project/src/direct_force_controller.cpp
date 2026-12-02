@@ -28,6 +28,8 @@
 
 namespace project {
 
+constexpr std::int64_t kMarkerTimeoutNs = 500000000LL;
+
 
 controller_interface::return_type DirectForceController::update(
   const rclcpp::Time& /*time*/,
@@ -50,13 +52,17 @@ controller_interface::return_type DirectForceController::update(
 
     double dt = period.seconds();
     elapsed_time_ = elapsed_time_ + dt;
-    constexpr std::int64_t kMarkerTimeoutNs = 500000000LL;
     const auto steady_now = std::chrono::steady_clock::now().time_since_epoch();
     const auto now_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(steady_now).count();
     const auto last_seen_ns = marker_last_seen_ns_.load();
     const bool marker_fresh =
         last_seen_ns > 0 && now_ns - last_seen_ns < kMarkerTimeoutNs;
+    if (!marker_fresh && marker_detected_.exchange(false)) {
+        RCLCPP_WARN(
+            get_node()->get_logger(),
+            "ArUco marker pose is stale; waiting for reacquisition");
+    }
 
     // Save current state to KDL variables for solvers
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
@@ -84,16 +90,20 @@ controller_interface::return_type DirectForceController::update(
         const auto& T_cam_marker = *rt_marker_pose_buffer_.readFromRT()->get();
         const KDL::Frame candidate_marker_pose = T_base_camera_ * T_cam_marker;
         marker_processed_generation_ = pose_generation;
-        if (!has_last_marker_pose_) {
+        const bool reset_marker_filter = marker_filter_reset_.exchange(false);
+        if (!has_last_marker_pose_ || reset_marker_filter) {
             last_marker_pose_ = candidate_marker_pose;
             has_last_marker_pose_ = true;
+            marker_position_rejections_ = 0;
         } else {
             constexpr double kMaxMarkerPositionStep = 0.08;
             constexpr double kMaxMarkerRotationStep = 0.7;
             constexpr double kPoseFilterAlpha = 0.35;
+            constexpr std::size_t kMaxConsecutivePositionRejections = 5;
             const KDL::Vector position_delta =
                 candidate_marker_pose.p - last_marker_pose_.p;
             if (position_delta.Norm() <= kMaxMarkerPositionStep) {
+                marker_position_rejections_ = 0;
                 last_marker_pose_.p =
                     last_marker_pose_.p + kPoseFilterAlpha * position_delta;
 
@@ -114,6 +124,9 @@ controller_interface::return_type DirectForceController::update(
                         filtered_rotation.x(), filtered_rotation.y(),
                         filtered_rotation.z(), filtered_rotation.w());
                 }
+            } else if (++marker_position_rejections_ >= kMaxConsecutivePositionRejections) {
+                last_marker_pose_ = candidate_marker_pose;
+                marker_position_rejections_ = 0;
             }
         }
     }
@@ -252,9 +265,7 @@ controller_interface::return_type DirectForceController::update(
             }
         }
         xd_kdl_ = KDL::Frame(
-            patting_enabled_ ? visual_servo_orientation_ :
-                KDL::Rotation::RotX(M_PI) * last_marker_pose_.M,
-            visual_servo_target_position_);
+            visual_servo_orientation_, visual_servo_target_position_);
     } else if (patting_enabled_) {
         h_d_.setZero();
     }
@@ -487,8 +498,8 @@ CallbackReturn DirectForceController::on_init() {
         patting_enabled_ = auto_declare<bool>("patting_enabled", false);
         marker_offset_z_ = auto_declare<double>("marker_offset_z", 0.4);
         pat_contact_offset_ = auto_declare<double>("pat_contact_offset", 0.11);
-        pat_contact_force_ = auto_declare<double>("pat_contact_force", 3.0);
-        pat_max_force_ = auto_declare<double>("pat_max_force", 6.0);
+        pat_contact_force_ = auto_declare<double>("pat_contact_force", 10.0);
+        pat_max_force_ = auto_declare<double>("pat_max_force", 12.0);
         obstacle_influence_distance_ =
             auto_declare<double>("obstacle_influence_distance", 0.25);
         obstacle_repulsion_gain_ = auto_declare<double>("obstacle_repulsion_gain", 10.0);
@@ -680,7 +691,7 @@ CallbackReturn DirectForceController::on_activate(
         RCLCPP_ERROR(get_node()->get_logger(), "Failed to compute initial end-effector pose");
         return CallbackReturn::ERROR;
     }
-    visual_servo_orientation_ = x_kdl_.M;
+    visual_servo_orientation_ = KDL::Rotation::RotX(M_PI);
     if (visual_servo_enabled_) {
         q_camera_.resize(NUM_JOINTS);
         rt_marker_pose_buffer_.writeFromNonRT(
@@ -689,6 +700,8 @@ CallbackReturn DirectForceController::on_activate(
         marker_pose_generation_.store(0);
         marker_processed_generation_ = 0;
         marker_last_seen_ns_.store(0);
+        marker_filter_reset_.store(false);
+        marker_position_rejections_ = 0;
         last_marker_pose_ = KDL::Frame::Identity();
         has_last_marker_pose_ = false;
         visual_servo_target_position_ = x_kdl_.p;
@@ -808,8 +821,12 @@ void DirectForceController::marker_pose_callback(
     T_cam_marker->p = KDL::Vector(msg->data[9], msg->data[10], msg->data[11]);
     rt_marker_pose_buffer_.writeFromNonRT(T_cam_marker);
     const auto steady_now = std::chrono::steady_clock::now().time_since_epoch();
-    marker_last_seen_ns_.store(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(steady_now).count());
+    const auto now_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(steady_now).count();
+    const auto previous_seen_ns = marker_last_seen_ns_.exchange(now_ns);
+    if (previous_seen_ns == 0 || now_ns - previous_seen_ns >= kMarkerTimeoutNs) {
+        marker_filter_reset_.store(true);
+    }
     marker_pose_generation_.fetch_add(1);
 
     if (!marker_detected_.exchange(true)) {

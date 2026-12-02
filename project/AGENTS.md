@@ -86,26 +86,30 @@ Progress report (2026-12-01)
 - Visual servoing and box-obstacle repulsion code are available in that
   controller. Obstacle avoidance is currently disabled; scene and marker
   bridging cover the conveyor and head targets only.
-- The launch camera mount, 120-degree field of view, and 960x720 resolution
-  are passed through Xacro; expansion verified the camera at `(0, -0.12, 0.09)`
+- The launch camera mount, 80-degree field of view, and 640x480 resolution are
+  passed through Xacro; expansion verified the camera at `(0, -0.12, 0.09)`
   relative to link 7, laterally clear of the force sensor. The hover offset is
-  0.40 m, matching exercise 5. A camera probe detected ArUco ID 0 in 427 of 483
-  frames (88.4%), with a 144 px median edge margin. The conveyor now moves at
-  0.02 m amplitude over 60 seconds. Pat descent/retreat take 4/2 seconds.
+  0.40 m, matching exercise 5. Joint 1 now starts at 0 radians, as in exercise
+  5. A prior camera probe using 960x720 detected
+  ArUco ID 0 in 427 of 483 frames (88.4%), with a 144 px median edge margin.
+  The conveyor moves at 0.02 m amplitude over 60 seconds. Pat descent/retreat
+  take 4/2 seconds.
 - The scene now has one head, with marker ID 0 centered on the conveyor; the
   second head and its TF/visualization entries were removed. The controller
-  holds its startup end-effector orientation during marker tracking instead
-  of deriving tool orientation from the marker frame.
+  holds a fixed downward-facing end-effector orientation during marker tracking
+  instead of deriving tool orientation from the marker frame.
 - Visual target updates are now filtered and slew-limited: base-frame marker
   jumps over 0.08 m are ignored, target speed is capped at 0.15 m/s, and
   detection older than 0.5 seconds during a pat phase returns the arm to the
-  last known hover position. The null-space solve is damped near singularities
-  and joint torque commands are capped at the FR3 effort limits.
+  last known hover position. Marker pose filtering resets after reacquisition.
+  The null-space solve is damped near singularities and joint torque commands
+  are capped at the FR3 effort limits.
 - Task-space tracking gains are now 4 rad/s with critical damping; the
   force-admittance gains remain unchanged to preserve compliant contact.
 - A prior run aborted at 7.05 N during retreat. In the latest centered-scene
   45-second smoke test, the controller completed three contact/retreat cycles,
   logging a 0.30 N peak during contact. Physical contact and safe repeatability
-  remain unverified.
+  remain unverified. The contact target is now 10 N with a 12 N abort threshold;
+  that higher force setting has not yet been validated.
 - Do not add another arm command controller. Validate repeatable compliant
   contact before restoring the obstacle as the final feature.

@@ -159,8 +159,8 @@ class DirectForceController : public controller_interface::ControllerInterface {
         bool patting_enabled_{false};
         double marker_offset_z_{0.25};
         double pat_contact_offset_{0.11};
-        double pat_contact_force_{1.5};
-        double pat_max_force_{6.0};
+        double pat_contact_force_{10.0};
+        double pat_max_force_{12.0};
         double obstacle_influence_distance_{0.20};
         double obstacle_repulsion_gain_{10.0};
         double max_obstacle_torque_{10.0};
@@ -169,7 +169,9 @@ class DirectForceController : public controller_interface::ControllerInterface {
         KDL::Vector visual_servo_target_position_;
         bool visual_servo_target_initialized_{false};
         bool has_last_marker_pose_{false};
+        std::size_t marker_position_rejections_{0};
         std::atomic<std::int64_t> marker_last_seen_ns_{0};
+        std::atomic<bool> marker_filter_reset_{false};
         PatPhase pat_phase_{PatPhase::SEARCHING};
         bool pat_force_abort_{false};
         double pat_phase_start_{0.0};

@@ -137,15 +137,15 @@
         <inertial>
           <mass>0.3</mass>
           <inertia>
-            <ixx>0.000912</ixx>
-            <iyy>0.000912</iyy>
-            <izz>0.000844</izz>
+            <ixx>0.00349</ixx>
+            <iyy>0.00349</iyy>
+            <izz>0.006</izz>
           </inertia>
         </inertial>
         <collision name="head_collision">
           <geometry>
             <cylinder>
-              <radius>0.075</radius>
+              <radius>0.2</radius>
               <length>0.14</length>
             </cylinder>
           </geometry>
@@ -161,7 +161,7 @@
         <visual name="head_visual">
           <geometry>
             <cylinder>
-              <radius>0.075</radius>
+              <radius>0.2</radius>
               <length>0.14</length>
             </cylinder>
           </geometry>
@@ -171,7 +171,7 @@
           </material>
         </visual>
         <visual name="aruco_marker">
-          <pose>0 0 0.072 0 0 0</pose>
+          <pose>0 0.1 0.072 0 0 0</pose>
           <geometry>
             <plane>
               <normal>0 0 1</normal>

@@ -51,10 +51,6 @@ controller_interface::return_type DirectForceController::update(
     double dt = period.seconds();
     elapsed_time_ = elapsed_time_ + dt;
     constexpr std::int64_t kMarkerTimeoutNs = 500000000LL;
-    // Grace period (s) during which a briefly lost marker does not abort the
-    // pat; the arm keeps targeting the last known pose so momentary occlusion
-    // (tool/sensor briefly blocking the marker) does not trigger a retreat.
-    constexpr double kMarkerLossGraceS = 0.5;
     const auto steady_now = std::chrono::steady_clock::now().time_since_epoch();
     const auto now_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(steady_now).count();
@@ -133,25 +129,12 @@ controller_interface::return_type DirectForceController::update(
 
             h_d_.setZero();
 
-            // Track continuous marker loss so a momentary occlusion does not
-            // immediately abort the pat; during the grace period the arm keeps
-            // targeting the last known pose.
-            const bool marker_lost = !marker_fresh;
-            if (marker_lost && marker_lost_start_ < 0.0) {
-                marker_lost_start_ = elapsed_time_;
-            } else if (!marker_lost) {
-                marker_lost_start_ = -1.0;
-            }
-            const bool marker_lost_too_long =
-                marker_lost_start_ >= 0.0 &&
-                (elapsed_time_ - marker_lost_start_) > kMarkerLossGraceS;
-
             if (pat_phase_ == PatPhase::SEARCHING && marker_fresh) {
                 pat_phase_ = PatPhase::APPROACHING;
                 pat_phase_start_ = elapsed_time_;
                 pat_settled_time_ = 0.0;
                 RCLCPP_INFO(get_node()->get_logger(), "Pat cycle: approaching marker");
-            } else if (marker_lost_too_long &&
+            } else if (!marker_fresh &&
                        (pat_phase_ == PatPhase::APPROACHING ||
                         pat_phase_ == PatPhase::WAITING ||
                         pat_phase_ == PatPhase::DESCENDING ||
@@ -159,11 +142,9 @@ controller_interface::return_type DirectForceController::update(
                 pat_phase_ = PatPhase::RETREATING;
                 pat_phase_start_ = elapsed_time_;
                 pat_retreat_start_offset_ = pat_current_offset_;
-                marker_lost_start_ = -1.0;
                 RCLCPP_WARN(
                     get_node()->get_logger(),
-                    "Marker lost for %.2f s; returning to the last known hover position",
-                    elapsed_time_ - marker_lost_start_);
+                    "Marker lost; returning to the last known hover position");
             }
 
             switch (pat_phase_) {

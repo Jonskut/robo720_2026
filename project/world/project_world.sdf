@@ -170,16 +170,11 @@
             <diffuse>0.72 0.48 0.34 1</diffuse>
           </material>
         </visual>
-        <!-- ArUco marker relocated to the side of the head, away from the
-             patting contact point on top. The patting tool contacts the top
-             surface, so placing the vision target on the side (facing the
-             approaching robot/camera) prevents the tool + force sensor from
-             occluding the marker during close approach. -->
         <visual name="aruco_marker">
-          <pose>-0.075 0 0.05 0 0 0</pose>
+          <pose>0 0 0.072 0 0 0</pose>
           <geometry>
             <plane>
-              <normal>-1 0 0</normal>
+              <normal>0 0 1</normal>
               <size>0.15 0.15</size>
             </plane>
           </geometry>

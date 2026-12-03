@@ -25,7 +25,7 @@ ros2 launch project robot.launch.py
 
 - Builds run from the wrong directory leave `build/`, `install/` and `log/` inside the repo. `.gitignore` ignores them (`**/build`, `**/install`, `**/log`); delete any that appear. A sourced nested `install/setup.bash` shadows the real overlay; open a fresh terminal to clear it.
 - Rebuild after changing `config/`, `launch/`, `world/` or `model/`. `project` installs them by copy, without `--symlink-install`.
-- The repo has no unit tests. To verify a change, launch the simulation and watch the logs: the conveyor driver's progress and stop message, the controller's `Obstacle avoidance active` lines, the pat phase transitions and the force abort messages. A full scenario (belt run, box pass, stop, two or three pats) takes about 150 s.
+- The repo has no unit tests. To verify a change, launch the simulation (add `plotjuggler:=false` for headless runs) and watch the logs: the conveyor driver's progress and stop message, the controller's `Obstacle avoidance active` lines, the pat phase transitions and the force abort messages. A full scenario (belt run, box pass, stop, two or three pats) takes about 150 s.
 - To test without disturbing a running simulation, isolate the launch: `ROS_DOMAIN_ID=77 IGN_PARTITION=test GZ_PARTITION=test ros2 launch project robot.launch.py`. Make sure no stale `ign gazebo` server is left over from an earlier run.
 - Exercise launches, from each exercise's `README.md`:
   - `ros2 launch ex3 robot.launch.py`
@@ -75,6 +75,8 @@ What `launch/robot.launch.py` starts:
 - `scripts/conveyor_driver.py`: it waits until `direct_force_controller` is active and moves the belt at 0.05 m/s. It stops once the box is 0.35 m past the hover spot and the tag is detected and reachable: the hover point above the measured marker, found through TF from the camera frame, lies 0.30-0.80 m from the base axis. It then latches `/conveyor/stopped` (std_msgs/Bool, transient local). It runs on wall time, because nothing bridges `/clock`; a node with `use_sim_time` and a timer never ticks here.
 - `scripts/scene_tf_bridge.py`: republishes the Gazebo poses to `/tf` and `/markers`. Gazebo reports link poses relative to the model, so it composes conveyor * link. The box is the `/markers` cube with ns `project_scene` and id 2, which the controller and the conveyor driver read. Its size is duplicated from the SDF.
 - RViz with `config/config.rviz`.
+- Gazebo's GUI config `config/gazebo_gui.config` (via `--gui-config`): the stock Fortress `gui.config` with the camera pose set to match the RViz orbit view. If the RViz view changes, recompute it: camera = focal + distance·(cos p cos y, cos p sin y, sin p), with Gazebo RPY (0, p, y+π).
+- PlotJuggler with `config/plotjuggler_config.xml` (Force, Tracking and Obstacle tabs), started once the controller spawner exits; skip it with `plotjuggler:=false`. Answer Yes to "Start Streaming?". In PlotJuggler 3.17 that prompt is the only way to stream with the layout's curves kept; `--start_streamer` only preselects the plugin. The controller publishes the plotted diagnostics under `/direct_force_controller/` (`force_measured`, `force_desired`, `pose_error`, `pat_phase`, `obstacle/*`, ...) at `diagnostics_rate`, using `realtime_tools::RealtimePublisher`.
 
 ### What the controller does
 
@@ -84,11 +86,12 @@ The controller runs at 1 kHz, sends effort commands, and reads position and velo
 2. **Visual-servo target.** The target is the marker position plus (0, `marker_offset_y`, z-offset), with a fixed downward tool orientation. The target moves at most 0.15 m/s.
 3. **Pat state machine** (`PatPhase`):
    - In `SEARCHING` the arm holds the goal pose, which defaults to the pose at activation, and stays stiff. It moves to `APPROACHING` only when the marker is fresh and, with `wait_for_conveyor`, after `/conveyor/stopped` is true.
-   - `SEARCHING` to `APPROACHING` to `WAITING` to `DESCENDING` (4 s down to `pat_contact_offset`) to `CONTACT` to `RETREATING` (2 s).
-   - `CONTACT` holds `pat_contact_force` within ±1 N for 0.5 s; it times out after 40 s.
-   - Any force above `pat_max_force` sends the arm to `RETREATING` and then `ABORTED`.
+   - `SEARCHING` to `APPROACHING` to `WAITING` to `DESCENDING` (1.5 s down to `pat_contact_offset`) to `CONTACT` to `RETREATING` (1 s). A pat cycle takes about 6 s.
+   - `CONTACT` presses at up to `pat_contact_speed` until `pat_contact_force` is within ±1 N for 0.1 s; it times out after 5 s.
+   - The visual target is slew-limited to 0.15 m/s while tracking, and to `pat_target_speed` (0.5 m/s) during the pat stroke.
+   - `pat_abort_samples` (3) consecutive F/T readings above `pat_max_force` send the arm to `RETREATING` and then `ABORTED`. The sensor runs at 100 Hz, so the controller counts new messages, not ticks.
    - A stale marker during an approach or a pat makes the arm return to the hover point.
-4. **Force loop.** The F/T reading is low-pass filtered and rotated into the base frame, as in ex7. In `CONTACT`, a damped admittance (gains `Mt_`, `KPt_`, `KDt_`) turns the force error into a bounded reference offset `z_tilde_`: at most 5 cm, and at most 1 mm/s along z. `Tg_` is the goal with that offset added.
+4. **Force loop.** The F/T reading is low-pass filtered and rotated into the base frame, as in ex7. In `CONTACT`, a damped admittance (gains `Mt_`, `KPt_`, `KDt_`) turns the force error into a bounded reference offset `z_tilde_`: at most 5 cm, and at most `pat_contact_speed` along z. `Tg_` is the goal with that offset added.
 5. **Task-space inverse dynamics.** The loop uses unit mass and the per-axis ex7 gains `p_gains` [80, 80, 80, 40, 40, 40] and `d_gains` [14, 14, 14, 10, 10, 10] from `config/controllers.yaml`. The null-space torque is a posture spring toward the activation pose, projected with N = I - Jᵀ J̄ᵀ, the dynamically consistent projector. Torques are clamped to the FR3 effort limits.
 6. **Obstacle avoidance (ex6 potential field).** Every link is sampled along its length against the box, inflated by `obstacle_margin`. With D the squared distance, K = k (1/D - 1/Q²)/D².
    - Link repulsion K J_pᵀ 2d goes through N, with gain `obstacle_repulsion_gain`.
@@ -113,4 +116,5 @@ Parameters live in `config/controllers.yaml`:
 ## Known issues (as of 2026-12-03)
 
 - The box is turned 45 degrees on purpose. A flat face approaching the tool head-on gives a repulsion along the travel direction only, so the field drags the tool along in front of the box instead of moving it aside.
+- Occasional force spikes of more than 100 N appear in mid-press. They are single sensor readings and look like a simulation glitch. The abort debounce (`pat_abort_samples`) rides through them; the root cause is not investigated.
 - The FR3's elbow self-motion buys only about 2 cm near the pat pose, so link-only avoidance cannot clear a box placed directly under the forearm.

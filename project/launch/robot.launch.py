@@ -2,12 +2,20 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription, SetEnvironmentVariable
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    RegisterEventHandler,
+    SetEnvironmentVariable,
+)
+from launch.event_handlers import OnProcessExit
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import (
     Command,
     EnvironmentVariable,
     FindExecutable,
+    LaunchConfiguration,
     PathJoinSubstitution,
 )
 from launch_ros.actions import Node
@@ -71,6 +79,9 @@ def generate_launch_description():
     world_file = os.path.join(
         get_package_share_directory("project"), "world", "project_world.sdf"
     )
+    gazebo_gui_config = os.path.join(
+        get_package_share_directory("project"), "config", "gazebo_gui.config"
+    )
     rviz_config = PathJoinSubstitution(
         [FindPackageShare("project"), "config", "config.rviz"]
     )
@@ -124,7 +135,10 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(
             [FindPackageShare("ros_gz_sim"), "/launch/gz_sim.launch.py"]
         ),
-        launch_arguments={"gz_args": f" -r -v 1 {world_file}"}.items(),
+        # gazebo_gui.config starts the 3D view at the same angle as RViz
+        launch_arguments={
+            "gz_args": f" -r -v 1 {world_file} --gui-config {gazebo_gui_config}"
+        }.items(),
     )
     rviz = Node(
         package="rviz2",
@@ -174,8 +188,36 @@ def generate_launch_description():
         output="screen",
         parameters=[{"use_sim_time": True}],
     )
+    # PlotJuggler with the diagnostics layout (config/plotjuggler_config.xml), as in
+    # ex2/ex3/ex7. Disable with plotjuggler:=false. Answer Yes to "Start
+    # Streaming?": that starts the ROS2 subscriber with the layout's topics and
+    # keeps the layout's curves (PlotJuggler 3.17 has no flag to skip the prompt;
+    # --start_streamer only preselects the plugin). It is launched once the
+    # controller spawner has finished, so the topics already exist when it
+    # subscribes.
+    plotjuggler_arg = DeclareLaunchArgument(
+        "plotjuggler",
+        default_value="true",
+        description="Plot the controller diagnostics (/direct_force_controller/...)",
+    )
+    plotjuggler = Node(
+        package="plotjuggler",
+        executable="plotjuggler",
+        output="screen",
+        arguments=[
+            "-l",
+            PathJoinSubstitution(
+                [FindPackageShare("project"), "config", "plotjuggler_config.xml"]),
+            "--nosplash",
+            "--buffer_size",
+            "30",  # seconds of live history
+        ],
+        condition=IfCondition(LaunchConfiguration("plotjuggler")),
+    )
+
     return LaunchDescription(
         [
+            plotjuggler_arg,
             set_model_path,
             robot_state_publisher,
             joint_state_spawner,
@@ -187,5 +229,11 @@ def generate_launch_description():
             scene_tf_bridge,
             aruco_detector,
             rviz,
+            RegisterEventHandler(
+                OnProcessExit(
+                    target_action=direct_force_controller_spawner,
+                    on_exit=[plotjuggler],
+                )
+            ),
         ]
     )

@@ -34,14 +34,19 @@ keeps the marker in frame as the wrist approaches. The detector uses the
 measured 0.1071 m marker width.
 Joint 1 starts at 0 radians to match the exercise 5 arm-base yaw.
 During visual servoing, the controller holds a fixed downward-facing tool
-orientation so marker rotation cannot tilt the end effector. Patting uses a
-4-second descent to a 0.12 m stand-off and a 2-second retreat. Contact force
-correction is applied only during contact and limited to 1 mm/s to
-avoid impact spikes. Force feedback uses a damped admittance; the head collider
+orientation so marker rotation cannot tilt the end effector. Each pat is a quick stroke: a 1.5-second descent from the 0.40 m hover to a
+0.12 m stand-off just above the head, a compliant press, and a 1-second retreat.
+A full cycle takes about 6 seconds. During the stroke the target may move at up
+to 0.5 m/s (`pat_target_speed`); marker tracking stays limited to 0.15 m/s.
+Contact force correction is applied only during contact, at up to 3 cm/s
+(`pat_contact_speed`). Force feedback uses a damped admittance; the head collider
 uses compliant ODE contact settings for stable force feedback. The controller
-holds 10 N within a 1 N tolerance for 0.5 seconds, then retreats. If it cannot
-reach the force target within 40 seconds, it logs a warning and retreats; if
-measured force exceeds 12 N, it aborts and retreats immediately. The task-space
+presses until the force is within 1 N of 10 N for 0.1 seconds (peaks about
+10.8 N), then lifts off. If it cannot reach the force target within 5 seconds,
+it logs a warning and retreats. If three F/T readings in a row (`pat_abort_samples`;
+the sensor runs at 100 Hz) exceed 12 N, it aborts and retreats; a single
+over-limit reading is only logged, because the simulated sensor occasionally
+reports one-sample spikes of more than 100 N. The task-space
 tracking loop uses the ex7 solution gains: `p_gains` 80/40 and `d_gains` 14/10
 (translation/rotation). The head's collision cylinder
 matches its visible 0.2 m radius and mass. Marker poses are smoothed; single
@@ -87,6 +92,32 @@ a flat face approaching head-on would only push the tool along in front of it. `
 publishes the box from Gazebo's pose stream as a `/markers` cube (namespace
 `project_scene`, id 2), which the controller reads.
 
+The Gazebo window opens at the same viewing angle as RViz
+(`config/gazebo_gui.config`, passed with `--gui-config`).
+
+## Plotting
+
+The launch opens PlotJuggler with `config/plotjuggler_config.xml` (as in
+ex2/ex3/ex7; disable with `plotjuggler:=false`) once the controller is active.
+Answer Yes to "Start Streaming?": that subscribes to the layout's topics and the
+plots scroll live with the simulation, keeping 30 s of history. Answering No
+leaves the plots empty, because PlotJuggler then drops the layout's curves. The controller publishes these at
+`diagnostics_rate` (100 Hz) under `/direct_force_controller/`:
+
+| Topic | Type | Content |
+|---|---|---|
+| `force_measured`, `force_desired` | WrenchStamped | Filtered base-frame force at the tool and the wanted force (z is -10 N in CONTACT; both are negative while pressing) |
+| `admittance_offset` | Vector3Stamped | Compliant reference offset `z_tilde` from the force loop |
+| `pose_error` | TwistStamped | Task-space error (position in m, rotation in rad) |
+| `ee_position`, `target_position` | PointStamped | End effector and visual-servo target |
+| `pat_phase` | Float64 | 0 searching, 1 approaching, 2 waiting, 3 descending, 4 contact, 5 retreating, 6 aborted |
+| `obstacle/clearance` | Float64 | Closest arm distance to the inflated box (capped at 1 m) |
+| `obstacle/tool_potential` | Float64 | ex6 tool potential U = k/2 (1/D - 1/Q^2)^2 |
+| `obstacle/tool_acceleration` | Vector3Stamped | Tool push, the gradient of that potential (clamped) |
+| `obstacle/link_torque` | Float64 | Norm of the null-space link repulsion torque |
+
+The layout has three tabs: Force, Tracking and Obstacle.
+
 Gazebo's Contact and ForceTorque systems provide the wrist force sensor on
 `/sensor_joint/force_torque`. The launch also starts the camera/force bridges,
-ArUco detector, scene-transform bridge, conveyor driver, and RViz.
+ArUco detector, scene-transform bridge, conveyor driver, RViz and PlotJuggler.

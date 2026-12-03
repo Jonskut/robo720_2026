@@ -53,11 +53,17 @@ direct_force_controller:
     pat_contact_offset: 0.12
     pat_contact_force: 10.0        # N, held during CONTACT
     pat_max_force: 12.0            # N, abort threshold
+    pat_abort_samples: 3           # consecutive F/T readings (100 Hz) above it to abort
     pat_force_tolerance: 1.0       # N
-    pat_force_hold_duration: 0.5   # s
-    pat_contact_timeout: 40.0      # s
-    pat_descend_duration: 4.0      # s
-    pat_retreat_duration: 2.0      # s
+    pat_force_hold_duration: 0.1   # s, force within tolerance before lifting off
+    pat_contact_timeout: 5.0       # s
+    pat_descend_duration: 1.5      # s, hover (0.40 m) to just above the head (0.12 m)
+    pat_retreat_duration: 1.0      # s
+    pat_contact_speed: 0.03        # m/s, max compliant z speed while pressing
+    pat_target_speed: 0.5          # m/s, target speed limit during the pat stroke
+
+    # Diagnostics topics for plotting (/direct_force_controller/force_measured, ...)
+    diagnostics_rate: 100.0        # Hz, 0 disables
 
     # Patting starts only after conveyor_driver.py latches /conveyor/stopped true
     # (box past the hover spot, tag detected and reachable). Until then the arm

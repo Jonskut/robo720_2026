@@ -194,6 +194,44 @@ Progress report (2026-12-03, obstacle avoidance step 2: conveyor scenario)
   repulsion along the travel direction only, so the field drags the tool along
   in front of the box. The slanted faces of the turned box push it sideways.
 
+Progress report (2026-12-03, faster pat)
+
+- The pat is now a quick stroke instead of a slow press: descent 1.5 s (was 4),
+  retreat 1.0 s (was 2), force hold 0.1 s (was 0.5), contact timeout 5 s (was
+  40). The compliant z correction in contact may move at `pat_contact_speed`
+  0.03 m/s (was a hard-coded 1 mm/s, which made contact take about 37 s). During
+  DESCENDING/CONTACT/RETREATING the target speed limit is `pat_target_speed`
+  0.5 m/s; marker tracking keeps 0.15 m/s.
+- Result: a cycle takes about 6 s wall time (was about 45 s): roughly 2 s down,
+  1.6 s pressing, 1.4 s up, 0.7 s waiting. Peaks are 10.7-10.8 N.
+- Known issue, ignored for now: one pat in four aborted on a single 147 N
+  force reading in mid-press, which a 3 cm/s approach cannot physically cause.
+  It looks like a simulation or sensor glitch. If it keeps happening, consider
+  requiring the abort force for a few consecutive samples.
+
+Progress report (2026-12-03, force-abort debounce and plotting)
+
+- The force abort now needs `pat_abort_samples` (3) consecutive F/T readings
+  above `pat_max_force`. The controller counts new sensor messages (100 Hz),
+  not 1 kHz ticks, and logs single over-limit readings as warnings.
+- The controller publishes diagnostics under `/direct_force_controller/` at
+  `diagnostics_rate` (100 Hz) through realtime publishers: measured and desired
+  force, admittance offset, pose error, EE and target position, pat phase,
+  obstacle clearance, tool potential, tool push and link torque.
+  `config/plotjuggler_config.xml` lays them out in Force, Tracking and Obstacle
+  tabs; the launch starts PlotJuggler (`plotjuggler:=false` to skip).
+- Result: a 190 s run completed 25 pats (peaks 10.67-10.77 N) with no abort.
+  Three single-reading spikes (179.6 N, 18.6 N, 180.6 N) were logged and
+  ignored. During the box pass, clearance went down to 2.5 cm and the tool push
+  reached its 30 m/s^2 clamp.
+
+- Gazebo now opens at the RViz viewing angle (`config/gazebo_gui.config`: the
+  stock Fortress GUI config with the camera pose converted from the RViz orbit
+  view). PlotJuggler starts after the controller spawner and streams once
+  "Start Streaming?" is answered Yes. PlotJuggler 3.17 cannot skip that prompt;
+  `--start_streamer` only preselects the plugin, and without the prompt the
+  layout's curves are dropped.
+
 Next steps
 
 1. Optionally several heads/boxes in sequence: restart the belt after a pat

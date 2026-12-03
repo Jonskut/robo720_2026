@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
@@ -32,7 +33,7 @@ constexpr std::int64_t kMarkerTimeoutNs = 6000000000LL;
 
 
 controller_interface::return_type DirectForceController::update(
-  const rclcpp::Time& /*time*/,
+  const rclcpp::Time& time,
   const rclcpp::Duration& period) {
     const auto phase_name = [](PatPhase phase) {
         switch (phase) {
@@ -281,12 +282,18 @@ controller_interface::return_type DirectForceController::update(
         if (hold_current_pose) {
             visual_servo_target_position_ = x_kdl_.p;
         } else {
+            // Marker tracking is slew-limited against detection jumps; the pat stroke
+            // itself (a smooth vertical profile over a still marker) may move faster.
             constexpr double kMaxVisualTargetSpeed = 0.15;
+            const bool pat_stroke = patting_enabled_ &&
+                (pat_phase_ == PatPhase::DESCENDING || pat_phase_ == PatPhase::CONTACT ||
+                 pat_phase_ == PatPhase::RETREATING);
             const KDL::Vector target_delta =
                 desired_position - visual_servo_target_position_;
             const double target_distance = target_delta.Norm();
             const double max_step =
-                kMaxVisualTargetSpeed * std::clamp(dt, 0.0, 0.01);
+                (pat_stroke ? pat_target_speed_ : kMaxVisualTargetSpeed) *
+                std::clamp(dt, 0.0, 0.01);
             if (target_distance > max_step && target_distance > 0.0) {
                 visual_servo_target_position_ =
                     visual_servo_target_position_ + (max_step / target_distance) * target_delta;
@@ -303,12 +310,12 @@ controller_interface::return_type DirectForceController::update(
     if (use_force_measurement_.load()) {
         // Read the force measurement
         h_e_ = *rt_force_torque_.readFromRT()->get();
+        const double sensor_force = h_e_.head<3>().norm();  // raw reading, for the abort
 
         // Low-pass filter force measurement
         h_e_ = h_e_old_ + 0.8 * (h_e_ - h_e_old_);
         h_e_old_ = h_e_;
         const Eigen::Vector3d sensor_force_vector = h_e_.head<3>();
-        const double sensor_force = sensor_force_vector.norm();
 
         // Rotate the wrench from the sensor frame to the base frame, keeping the
         // end effector as the reference point (as in the ex7 solution)
@@ -328,8 +335,28 @@ controller_interface::return_type DirectForceController::update(
                 pat_contact_force_settled_time_ = 0.0;
             }
         }
+        // Abort only after pat_abort_samples consecutive sensor readings above the
+        // limit. The sensor publishes at 100 Hz and update() runs at 1 kHz, so count
+        // new messages rather than ticks; a single glitched reading cannot abort.
+        const std::uint64_t force_generation =
+            force_torque_generation_.load(std::memory_order_acquire);
+        if (force_generation != force_torque_processed_generation_) {
+            force_torque_processed_generation_ = force_generation;
+            if (sensor_force > pat_max_force_) {
+                ++pat_over_force_samples_;
+                if (pat_over_force_samples_ < pat_abort_samples_) {
+                    RCLCPP_WARN(
+                        get_node()->get_logger(),
+                        "Force reading %.2f N above the %.2f N limit (%d of %d in a row)",
+                        sensor_force, pat_max_force_, pat_over_force_samples_,
+                        pat_abort_samples_);
+                }
+            } else {
+                pat_over_force_samples_ = 0;
+            }
+        }
         if (patting_enabled_ && !pat_force_abort_ &&
-            measured_force > pat_max_force_) {
+            pat_over_force_samples_ >= pat_abort_samples_) {
             const char* abort_phase = phase_name(pat_phase_);
             pat_force_abort_ = true;
             if (pat_phase_ != PatPhase::RETREATING) {
@@ -340,11 +367,11 @@ controller_interface::return_type DirectForceController::update(
             h_d_.setZero();
             RCLCPP_ERROR(
                 get_node()->get_logger(),
-                "Pat aborted in %s: sensor force [%.2f, %.2f, %.2f] N "
-                "(%.2f N), base force [%.2f, %.2f, %.2f] N (%.2f N), "
+                "Pat aborted in %s after %d readings above the limit: filtered sensor "
+                "force [%.2f, %.2f, %.2f] N, last reading %.2f N, base force [%.2f, %.2f, %.2f] N (%.2f N), "
                 "EE [%.3f, %.3f, %.3f] m, target [%.3f, %.3f, %.3f] m, "
                 "marker [%.3f, %.3f, %.3f] m; limit %.2f N; retreating",
-                abort_phase,
+                abort_phase, pat_over_force_samples_,
                 sensor_force_vector.x(), sensor_force_vector.y(), sensor_force_vector.z(),
                 sensor_force,
                 h_e_(0), h_e_(1), h_e_(2), measured_force,
@@ -366,7 +393,7 @@ controller_interface::return_type DirectForceController::update(
             z_dot_tilde_ += z_acceleration * dt;
             for (int i = 0; i < 6; ++i) {
                 const double max_velocity =
-                    patting_enabled_ && i == 2 ? 0.001 : 0.1;
+                    patting_enabled_ && i == 2 ? pat_contact_speed_ : 0.1;
                 z_dot_tilde_(i) =
                     std::clamp(z_dot_tilde_(i), -max_velocity, max_velocity);
             }
@@ -486,8 +513,10 @@ controller_interface::return_type DirectForceController::update(
     tau_pos_ = M_ * u_ + C_ + G_;
 
     tau_ = tau_pos_ + tau_null_;
+    const Vector7d link_obstacle_torque =
+        obstacle_avoidance_enabled_ ? Vector7d(N * link_torque) : Vector7d::Zero();
+    publish_diagnostics(time, obstacle_acceleration.head<3>(), link_obstacle_torque.norm());
     if (obstacle_avoidance_enabled_) {
-        const Vector7d link_obstacle_torque = N * link_torque;
         tau_ += link_obstacle_torque;
         if ((link_obstacle_torque.norm() > 0.05 || obstacle_acceleration.norm() > 0.05) &&
             elapsed_time_ - obstacle_log_time_ >= 0.5) {
@@ -542,11 +571,15 @@ CallbackReturn DirectForceController::on_init() {
         pat_contact_offset_ = auto_declare<double>("pat_contact_offset", 0.12);
         pat_contact_force_ = auto_declare<double>("pat_contact_force", 10.0);
         pat_max_force_ = auto_declare<double>("pat_max_force", 12.0);
+        pat_abort_samples_ = auto_declare<int>("pat_abort_samples", pat_abort_samples_);
+        diagnostics_rate_ = auto_declare<double>("diagnostics_rate", diagnostics_rate_);
         pat_force_tolerance_ = auto_declare<double>("pat_force_tolerance", 1.0);
         pat_force_hold_duration_ = auto_declare<double>("pat_force_hold_duration", 0.5);
         pat_contact_timeout_ = auto_declare<double>("pat_contact_timeout", 40.0);
         pat_descend_duration_ = auto_declare<double>("pat_descend_duration", 4.0);
         pat_retreat_duration_ = auto_declare<double>("pat_retreat_duration", 2.0);
+        pat_contact_speed_ = auto_declare<double>("pat_contact_speed", pat_contact_speed_);
+        pat_target_speed_ = auto_declare<double>("pat_target_speed", pat_target_speed_);
 
         p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
         d_gains_ = auto_declare<std::vector<double>>("d_gains", d_gains_);
@@ -575,7 +608,8 @@ CallbackReturn DirectForceController::on_init() {
             !positive(admittance_frequency_) || !positive(admittance_damping_ratio_) ||
             !positive(pat_force_tolerance_) || !positive(pat_force_hold_duration_) ||
             !positive(pat_contact_timeout_) || !positive(pat_descend_duration_) ||
-            !positive(pat_retreat_duration_)) {
+            !positive(pat_retreat_duration_) || !positive(pat_contact_speed_) ||
+            !positive(pat_target_speed_)) {
             RCLCPP_ERROR(get_node()->get_logger(), "Gains and pat timings must be positive");
             return CallbackReturn::ERROR;
         }
@@ -605,6 +639,8 @@ CallbackReturn DirectForceController::on_init() {
             pat_contact_offset_ >= marker_offset_z_ ||
             !std::isfinite(pat_contact_force_) || pat_contact_force_ <= 0.0 ||
             !std::isfinite(pat_max_force_) || pat_max_force_ <= pat_contact_force_ ||
+            pat_abort_samples_ < 1 ||
+            !std::isfinite(diagnostics_rate_) || diagnostics_rate_ < 0.0 ||
             !std::isfinite(obstacle_influence_distance_) ||
             obstacle_influence_distance_ <= 0.0 ||
             !std::isfinite(obstacle_repulsion_gain_) || obstacle_repulsion_gain_ < 0.0 ||
@@ -715,6 +751,27 @@ CallbackReturn DirectForceController::on_configure(
                 this, std::placeholders::_1));
     }
 
+    // Diagnostics for plotting; see config/plotjuggler_config.xml
+    {
+        auto node = get_node();
+        const auto make = [&node](auto& publisher, const std::string& name) {
+            using Message = typename std::decay_t<decltype(*publisher)>::ROSMessageType;
+            publisher = std::make_unique<realtime_tools::RealtimePublisher<Message>>(
+                node->create_publisher<Message>("~/" + name, rclcpp::SystemDefaultsQoS()));
+        };
+        make(force_measured_pub_, "force_measured");
+        make(force_desired_pub_, "force_desired");
+        make(pose_error_pub_, "pose_error");
+        make(ee_position_pub_, "ee_position");
+        make(target_position_pub_, "target_position");
+        make(admittance_offset_pub_, "admittance_offset");
+        make(pat_phase_pub_, "pat_phase");
+        make(obstacle_clearance_pub_, "obstacle/clearance");
+        make(obstacle_potential_pub_, "obstacle/tool_potential");
+        make(obstacle_tool_acceleration_pub_, "obstacle/tool_acceleration");
+        make(obstacle_link_torque_pub_, "obstacle/link_torque");
+    }
+
     conveyor_stopped_.store(false);
     if (wait_for_conveyor_) {
         // Latched by conveyor_driver.py once the box is past and the tag is reachable
@@ -822,6 +879,7 @@ CallbackReturn DirectForceController::on_activate(
         visual_servo_target_initialized_ = true;
         pat_phase_ = PatPhase::SEARCHING;
         pat_force_abort_ = false;
+        pat_over_force_samples_ = 0;
         pat_phase_start_ = 0.0;
         pat_settled_time_ = 0.0;
         pat_contact_peak_force_ = 0.0;
@@ -925,6 +983,7 @@ void DirectForceController::force_torque_callback(const std::shared_ptr<geometry
                  msg->wrench.torque.x, msg->wrench.torque.y, msg->wrench.torque.z);
     auto h_e_ptr = std::make_shared<Vector6d>(h_e);
     rt_force_torque_.writeFromNonRT(h_e_ptr);
+    force_torque_generation_.fetch_add(1, std::memory_order_release);
 }
 
 void DirectForceController::marker_pose_callback(
@@ -1003,6 +1062,87 @@ void DirectForceController::obstacle_marker_callback(
     rt_obstacles_.writeFromNonRT(obstacles);
 }
 
+void DirectForceController::publish_diagnostics(
+    const rclcpp::Time& time, const Eigen::Vector3d& obstacle_acceleration,
+    double link_obstacle_torque) {
+    // Real-time safe: each publisher is skipped if its non-RT thread is still busy
+    if (diagnostics_rate_ <= 0.0 || !force_measured_pub_ ||
+        (diagnostics_last_time_ >= 0.0 &&
+         elapsed_time_ - diagnostics_last_time_ < 1.0 / diagnostics_rate_)) {
+        return;
+    }
+    diagnostics_last_time_ = elapsed_time_;
+    const std::string& frame = root_link_;
+    const auto set_header = [&](auto& msg) {
+        msg.header.stamp = time;
+        msg.header.frame_id = frame;
+    };
+    const auto set_wrench = [&](auto& publisher, const Vector6d& wrench) {
+        if (publisher->trylock()) {
+            set_header(publisher->msg_);
+            publisher->msg_.wrench.force.x = wrench(0);
+            publisher->msg_.wrench.force.y = wrench(1);
+            publisher->msg_.wrench.force.z = wrench(2);
+            publisher->msg_.wrench.torque.x = wrench(3);
+            publisher->msg_.wrench.torque.y = wrench(4);
+            publisher->msg_.wrench.torque.z = wrench(5);
+            publisher->unlockAndPublish();
+        }
+    };
+    const auto set_point = [&](auto& publisher, const KDL::Vector& p) {
+        if (publisher->trylock()) {
+            set_header(publisher->msg_);
+            publisher->msg_.point.x = p.x();
+            publisher->msg_.point.y = p.y();
+            publisher->msg_.point.z = p.z();
+            publisher->unlockAndPublish();
+        }
+    };
+    const auto set_vector = [&](auto& publisher, double x, double y, double z) {
+        if (publisher->trylock()) {
+            set_header(publisher->msg_);
+            publisher->msg_.vector.x = x;
+            publisher->msg_.vector.y = y;
+            publisher->msg_.vector.z = z;
+            publisher->unlockAndPublish();
+        }
+    };
+    const auto set_value = [](auto& publisher, double value) {
+        if (publisher->trylock()) {
+            publisher->msg_.data = value;
+            publisher->unlockAndPublish();
+        }
+    };
+
+    // Base-frame force at the end effector, measured (filtered) and wanted. The
+    // desired force is -pat_contact_force along z in CONTACT, otherwise zero.
+    set_wrench(force_measured_pub_, h_e_);
+    set_wrench(force_desired_pub_, h_d_);
+    // Task-space error x_tilde (to the compliant reference Tg when force feedback is on)
+    if (pose_error_pub_->trylock()) {
+        set_header(pose_error_pub_->msg_);
+        pose_error_pub_->msg_.twist.linear.x = x_tilde_(0);
+        pose_error_pub_->msg_.twist.linear.y = x_tilde_(1);
+        pose_error_pub_->msg_.twist.linear.z = x_tilde_(2);
+        pose_error_pub_->msg_.twist.angular.x = x_tilde_(3);
+        pose_error_pub_->msg_.twist.angular.y = x_tilde_(4);
+        pose_error_pub_->msg_.twist.angular.z = x_tilde_(5);
+        pose_error_pub_->unlockAndPublish();
+    }
+    set_point(ee_position_pub_, x_kdl_.p);
+    set_point(target_position_pub_, xd_kdl_.p);
+    set_vector(admittance_offset_pub_, z_tilde_(0), z_tilde_(1), z_tilde_(2));
+    // 0 searching, 1 approaching, 2 waiting, 3 descending, 4 contact, 5 retreating, 6 aborted
+    set_value(pat_phase_pub_, static_cast<double>(static_cast<int>(pat_phase_)));
+    // Clearance to the inflated box (capped so "no obstacle" stays on the plot)
+    set_value(obstacle_clearance_pub_, std::min(obstacle_min_distance_, 1.0));
+    set_value(obstacle_potential_pub_, obstacle_potential_);
+    set_vector(
+        obstacle_tool_acceleration_pub_,
+        obstacle_acceleration.x(), obstacle_acceleration.y(), obstacle_acceleration.z());
+    set_value(obstacle_link_torque_pub_, link_obstacle_torque);
+}
+
 bool DirectForceController::compute_obstacle_repulsion(
     Vector7d& link_torque, Eigen::Vector3d& ee_acceleration) {
     // Potential field from the ex6 solution (PFEffortController), applied to box
@@ -1017,6 +1157,7 @@ bool DirectForceController::compute_obstacle_repulsion(
     link_torque.setZero();
     ee_acceleration.setZero();
     obstacle_min_distance_ = std::numeric_limits<double>::infinity();
+    obstacle_potential_ = 0.0;
     const auto* obstacle_buffer = rt_obstacles_.readFromRT();
     if (obstacle_buffer == nullptr || !*obstacle_buffer) {
         return true;
@@ -1118,6 +1259,9 @@ bool DirectForceController::compute_obstacle_repulsion(
             const Eigen::Vector3d gradient(
                 2.0 * closest_d.x(), 2.0 * closest_d.y(), 2.0 * closest_d.z());
             if (is_ee_segment) {
+                // Tool potential U = k/2 (1/D - 1/Q^2)^2; the push below is its gradient
+                obstacle_potential_ += 0.5 * obstacle_ee_repulsion_gain_ *
+                    (1.0 / D - 1.0 / Q2) * (1.0 / D - 1.0 / Q2);
                 ee_acceleration +=
                     obstacle_ee_repulsion_gain_ * (1.0 / D - 1.0 / Q2) / (D * D) * gradient;
                 continue;

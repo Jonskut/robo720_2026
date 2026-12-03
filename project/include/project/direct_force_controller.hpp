@@ -13,10 +13,15 @@
 
 #include <controller_interface/controller_interface.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
+#include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <realtime_tools/realtime_buffer.hpp>
+#include <realtime_tools/realtime_publisher.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <urdf/model.h>
 #include <visualization_msgs/msg/marker_array.hpp>
@@ -68,6 +73,26 @@ class DirectForceController : public controller_interface::ControllerInterface {
         rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr obstacle_marker_subscriber_;
         rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr conveyor_stopped_subscriber_;
         
+        // Diagnostics for plotting (PlotJuggler / rqt_plot), published from update()
+        template <typename T>
+        using RtPublisher = std::unique_ptr<realtime_tools::RealtimePublisher<T>>;
+        RtPublisher<geometry_msgs::msg::WrenchStamped> force_measured_pub_;
+        RtPublisher<geometry_msgs::msg::WrenchStamped> force_desired_pub_;
+        RtPublisher<geometry_msgs::msg::TwistStamped> pose_error_pub_;
+        RtPublisher<geometry_msgs::msg::PointStamped> ee_position_pub_;
+        RtPublisher<geometry_msgs::msg::PointStamped> target_position_pub_;
+        RtPublisher<geometry_msgs::msg::Vector3Stamped> admittance_offset_pub_;
+        RtPublisher<std_msgs::msg::Float64> pat_phase_pub_;
+        RtPublisher<std_msgs::msg::Float64> obstacle_clearance_pub_;
+        RtPublisher<std_msgs::msg::Float64> obstacle_potential_pub_;
+        RtPublisher<geometry_msgs::msg::Vector3Stamped> obstacle_tool_acceleration_pub_;
+        RtPublisher<std_msgs::msg::Float64> obstacle_link_torque_pub_;
+        double diagnostics_rate_{100.0};  // Hz, 0 disables
+        double diagnostics_last_time_{-1.0};
+        void publish_diagnostics(
+            const rclcpp::Time& time, const Eigen::Vector3d& obstacle_acceleration,
+            double link_obstacle_torque);
+
         // Buffer for RT update() loop (store a shared_ptr instead of the message itself -> less copying)
         realtime_tools::RealtimeBuffer<std::shared_ptr<KDL::Frame>> rt_goal_pose_buffer_;
         realtime_tools::RealtimeBuffer<std::shared_ptr<Vector6d>> rt_force_torque_;
@@ -172,11 +197,17 @@ class DirectForceController : public controller_interface::ControllerInterface {
         double pat_contact_offset_{0.12};
         double pat_contact_force_{10.0};
         double pat_max_force_{12.0};
+        int pat_abort_samples_{3};  // consecutive F/T readings above pat_max_force to abort
+        int pat_over_force_samples_{0};
+        std::atomic<std::uint64_t> force_torque_generation_{0};
+        std::uint64_t force_torque_processed_generation_{0};
         double pat_force_tolerance_{1.0};
         double pat_force_hold_duration_{0.5};
         double pat_contact_timeout_{40.0};
         double pat_descend_duration_{4.0};
         double pat_retreat_duration_{2.0};
+        double pat_contact_speed_{0.03};        // max compliant z speed in contact [m/s]
+        double pat_target_speed_{0.5};          // target speed limit while patting [m/s]
         // ex6 potential field: K = k_rep * (1/D - 1/Q^2) / D^2, D = squared distance
         double obstacle_influence_distance_{0.20};  // Q [m]
         double obstacle_repulsion_gain_{1e-5};      // k_rep
@@ -185,6 +216,7 @@ class DirectForceController : public controller_interface::ControllerInterface {
         double obstacle_ee_repulsion_gain_{7e-7};   // k_rep for the tool (task space)
         double max_obstacle_acceleration_{30.0};    // tool repulsion clamp [m/s^2]
         double obstacle_min_distance_{std::numeric_limits<double>::infinity()};
+        double obstacle_potential_{0.0};  // largest ex6 potential U = k/2 (1/D - 1/Q^2)^2
         unsigned int obstacle_min_segment_{0};  // chain segment closest to the obstacle
         double obstacle_log_time_{0.0};
         KDL::Frame last_marker_pose_;

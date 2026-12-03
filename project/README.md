@@ -118,6 +118,17 @@ leaves the plots empty, because PlotJuggler then drops the layout's curves. The 
 
 The layout has three tabs: Force, Tracking and Obstacle.
 
+## Free obstacle
+
+An orange 0.15 m cube (`movable_obstacle`) floats at (0.25, 0.65, 1.1) m, out
+of the arm's way. To bother the arm, select it in Gazebo and drag it with the
+Translate tool (T) or Rotate tool (R), for example next to the tool or the
+elbow. The model is static, so it stays where it is dropped. The scene bridge
+publishes it as `/markers` cube id 3, and the controller avoids every
+`project_scene` cube, so the same potential field acts on it as on the belt
+box. If it pushes the arm into a force abort, the arm stays in ABORTED until
+relaunch.
+
 Gazebo's Contact and ForceTorque systems provide the wrist force sensor on
 `/sensor_joint/force_torque`. The launch also starts the camera/force bridges,
 ArUco detector, scene-transform bridge, conveyor driver, RViz and PlotJuggler.

@@ -232,10 +232,25 @@ Progress report (2026-12-03, force-abort debounce and plotting)
   `--start_streamer` only preselects the plugin, and without the prompt the
   layout's curves are dropped.
 
+Progress report (2026-12-03, free obstacle)
+
+- Added `movable_obstacle`, a static 0.15 m cube at (0.25, 0.65, 1.1) m, out of
+  the arm's reach, to drag around in Gazebo. `scene_tf_bridge.py` publishes it
+  (TF `movable_obstacle_link`, `/markers` cube id 3), and the controller now
+  treats every `project_scene` cube as an obstacle, not only id 2.
+- Test: it was moved with `set_pose` (the same request the Translate tool sends)
+  next to the hover spot, (0.72, -0.30, 1.25) m. The tool kept 7.5 cm of
+  margin, pats continued at about 10.7 N, and after it was moved back, 15 pats
+  completed with no abort. One earlier run whose requests had no orientation
+  aborted at 26-29 N right after the move back and showed a phantom 2.5 cm
+  link3 clearance. It did not recur with full poses.
+- Not verified: whether DART moves the static box's collision geometry with
+  the pose. The avoidance uses the published pose either way.
+
 Next steps
 
 1. Optionally several heads/boxes in sequence: restart the belt after a pat
    cycle (e.g. a "done" topic from the controller) and re-arm the stop logic.
-2. Tidy-ups: the box size is duplicated between the SDF and
+2. Tidy-ups: both box sizes are duplicated between the SDF and
    `scene_tf_bridge.py`; `marker_offset_y/z` are duplicated between
    `controllers.yaml` and `conveyor_driver.py`'s defaults.

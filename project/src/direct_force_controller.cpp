@@ -1022,11 +1022,12 @@ void DirectForceController::marker_pose_callback(
 
 void DirectForceController::obstacle_marker_callback(
     const std::shared_ptr<visualization_msgs::msg::MarkerArray> msg) {
+    // Every project_scene cube is an obstacle: id 2 rides the belt, id 3 is the
+    // free box that can be dragged around in Gazebo.
     auto obstacles = std::make_shared<std::vector<BoxObstacle>>();
     for (const auto& marker : msg->markers) {
         if (marker.ns != "project_scene" ||
             marker.type != visualization_msgs::msg::Marker::CUBE ||
-            marker.id != 2 ||
             marker.action != visualization_msgs::msg::Marker::ADD ||
             (marker.header.frame_id != "world" && marker.header.frame_id != root_link_)) {
             continue;

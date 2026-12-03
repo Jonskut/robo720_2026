@@ -56,6 +56,10 @@ def _compose(left, right):
 # DirectForceController reads it from /markers (ns "project_scene", CUBE, id 2).
 OBSTACLE_MARKER_ID = 2
 OBSTACLE_SIZE = (0.10, 0.10, 0.52)
+# Free-standing box that can be dragged around in Gazebo (model movable_obstacle);
+# keep in sync with world/project_world.sdf. Published as cube id 3.
+MOVABLE_OBSTACLE_MARKER_ID = 3
+MOVABLE_OBSTACLE_SIZE = (0.15, 0.15, 0.15)
 
 
 class SceneTfBridge(Node):
@@ -92,6 +96,17 @@ class SceneTfBridge(Node):
             stamped.child_frame_id = child
             stamped.transform = transform
             transforms.append(stamped)
+        # Optional: the movable box (its link sits at the model origin)
+        movable_pose = None
+        if "movable_obstacle" in poses and "movable_obstacle_link" in poses:
+            movable_pose = _compose(
+                poses["movable_obstacle"], poses["movable_obstacle_link"])
+            stamped = TransformStamped()
+            stamped.header.stamp = stamp
+            stamped.header.frame_id = "world"
+            stamped.child_frame_id = "movable_obstacle_link"
+            stamped.transform = movable_pose
+            transforms.append(stamped)
         self._tf_pub.publish(TFMessage(transforms=transforms))
 
         head_pose = _compose(poses["conveyor"], poses["head_0_link"])
@@ -114,6 +129,16 @@ class SceneTfBridge(Node):
                 ),
             ]
         )
+        if movable_pose is not None:
+            markers.markers.append(
+                self._marker(
+                    MOVABLE_OBSTACLE_MARKER_ID,
+                    Marker.CUBE,
+                    movable_pose,
+                    MOVABLE_OBSTACLE_SIZE,
+                    (0.95, 0.55, 0.1),
+                )
+            )
         self._markers_pub.publish(markers)
 
     def _marker(self, marker_id, marker_type, pose, scale, color):

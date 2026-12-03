@@ -1,9 +1,8 @@
 # Compliant Head-Patting Arm
 
-The project combines the FR3 and wrist camera with ArUco head targets and a
-moving conveyor. The conveyor-mounted obstacle is intentionally removed and
-obstacle avoidance disabled until motion, visual servoing, and compliant
-patting are ready; it will be restored as the final integration step. The
+The project combines the FR3 and wrist camera with an ArUco-marked head and a
+red obstacle box, both riding a moving conveyor. The arm pats the head while an
+ex6-style potential field keeps its links clear of the box. The
 `DirectForceController` is the only arm command controller.
 
 Build and launch from the ROS workspace root (`~/ros2_ws`), not from
@@ -41,8 +40,8 @@ uses compliant ODE contact settings for stable force feedback. The controller
 holds 10 N within a 1 N tolerance for 0.5 seconds, then retreats. If it cannot
 reach the force target within 40 seconds, it logs a warning and retreats; if
 measured force exceeds 12 N, it aborts and retreats immediately. The task-space
-tracking loop uses critical damping at 4 rad/s, increasing to 8 rad/s during
-contact to track the compliant force target. The head's collision cylinder
+tracking loop uses the ex7 solution gains: `p_gains` 80/40 and `d_gains` 14/10
+(translation/rotation). The head's collision cylinder
 matches its visible 0.2 m radius and mass. Marker poses are smoothed; single
 position jumps over 0.08 m are
 rejected, but the filter re-baselines after five consecutive jumps or tracking
@@ -53,12 +52,24 @@ the last measured pose; if tracking is stale for 6 seconds during approach,
 waiting, or descent, the arm returns to the last known hover position and holds
 there until the marker is reacquired. During contact, it continues using the
 last measured marker pose. The null-space controller uses a damped solve near
-singular configurations, and commanded joint torques are capped at the FR3
-effort limits. The force-based reference offset is bounded.
+singular configurations and a posture spring (`null_space_stiffness`) toward
+the joint configuration at activation. Commanded joint torques are capped at
+the FR3 effort limits. The force-based reference offset is bounded.
 
 The conveyor oscillates over a 0.02 m amplitude with a 60-second period to keep
-the centered target movement small and slow. Obstacle-avoidance code remains in
-the controller but is inactive while `obstacle_avoidance_enabled` is false.
+the centered target movement small and slow. The belt is 0.57 m wide, reaching
+toward the robot. The obstacle box (0.12 x 0.16 x 0.47 m, top at z 1.30 m) rides
+on the belt between the robot and the head, beside the forearm's path. Without
+avoidance, the forearm passes within the 6 cm link margin of the box while patting.
+
+Obstacle avoidance uses the ex6 solution's potential field. For each arm link,
+sampled along its length, with D the squared distance to the box inflated by
+`obstacle_margin`: K = k_rep (1/D - 1/Q^2) / D^2, and the torque is
+K J_p^T 2d for D < Q^2. Repulsion on the arm links is projected into the
+dynamically consistent null space, so the elbow moves aside without disturbing
+the pat. Repulsion on the tool segment is applied directly. `scene_tf_bridge.py`
+publishes the box from Gazebo's pose stream as a `/markers` cube (namespace
+`project_scene`, id 2), which the controller reads.
 
 Gazebo's Contact and ForceTorque systems provide the wrist force sensor on
 `/sensor_joint/force_torque`. The launch also starts the camera/force bridges,

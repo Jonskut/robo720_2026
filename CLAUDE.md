@@ -2,6 +2,10 @@
 
 Guidance for working in this repository: the ROBO.720 Advanced Robotics course (Tampere University, autumn 2026). It holds exercises ex1–ex7 and a final project that simulates a Franka FR3 arm in Gazebo, under ROS 2 Humble with ros2_control.
 
+Your (claude) objective is to make the project, making changes only in project/.
+
+Do not write git commits, or anything else. You can suggest when it would be a good idea
+
 ## Environment
 
 - The code runs inside the course dev container: `.devcontainer/`, built on `osrf/ros:humble-desktop-full` with MoveIt, ros2_control, KDL, Eigen, OpenCV, and Ignition Gazebo Fortress (`ros_gz_*`, `ignition.msgs.*`).
@@ -19,10 +23,9 @@ source install/setup.bash
 ros2 launch project robot.launch.py
 ```
 
-- Running colcon from inside `src/robo720_2026` creates nested `build/`, `install/` and `log/` directories (ignored by git). If anyone sources a nested `install/setup.bash`, it shadows the real overlay. Delete those directories and open a fresh terminal.
+- Some builds were run from the wrong directory and left stray `build/`, `install/` and `log/` directories inside `src/robo720_2026/` and `src/robo720_2026/project/`. The repo-root `install/` is even committed. `.gitignore` covers `build/` and `log/` but not `install/`. If anyone sourced the nested `install/setup.bash`, it shadows the real overlay; open a fresh terminal to clear it.
 - Rebuild after changing `config/`, `launch/`, `world/` or `model/`. `project` installs them by copy, without `--symlink-install`.
 - The repo has no unit tests. To verify a change, launch the simulation and watch the controller logs: the phase transitions and the force abort messages.
-- A stale `ign gazebo server` left over from an earlier launch keeps `/controller_manager` alive, and the spawners then fail with "Failed loading controller". To test without disturbing another running sim, set `ROS_DOMAIN_ID`, `IGN_PARTITION` and `GZ_PARTITION` to unused values before `ros2 launch`.
 - Exercise launches, from each exercise's `README.md`:
   - `ros2 launch ex3 robot.launch.py`
   - `ros2 launch ex4 {gc_pd,joint_velocity_controller,kinematic_controller}.launch.py`
@@ -36,7 +39,7 @@ ros2 launch project robot.launch.py
 | Package | Role |
 |---|---|
 | `franka_kdl` | Shared library. `Solver` wraps KDL for FK, IK, velocity IK, the Jacobian and its derivative, M/G/C dynamics, and a damped pseudo-inverse. `robot_constants.hpp` defines `NUM_JOINTS=7`, `NUM_TASK=6`, `Vector6d` and `Vector7d`. Every controller uses it. |
-| `franka_description` | FR3 URDF/xacro and meshes. Kept identical to the course solution; do not edit it for project needs. The entry point is `urdf/effort_fr3_arm.urdf.xacro`, with args `sim_ignition`, `effort_commands`, `end_effector` (`ft_sensor` or the hand), `camera`, `initial_positions_file` and `simulation_controllers`. |
+| `franka_description` | FR3 URDF/xacro and meshes. The entry point is `urdf/effort_fr3_arm.urdf.xacro`, with args `sim_ignition`, `effort_commands`, `end_effector` (`ft_sensor` or the hand), `camera`, `initial_positions_file` and `simulation_controllers`. |
 | `ex1` | Plain C++ kinematics exercise, with no ROS node. |
 | `ex2` | Gazebo and MoveIt launch, using `franka_gripper_moveit`. |
 | `ex3`–`ex7` | ros2_control controller plugins, one per exercise: a joint PD controller (ex3); gravity-compensated PD and kinematic controllers (ex4); a visual-servo controller (ex5); potential-field obstacle avoidance (ex6); impedance, admittance and direct-force control (ex7). |
@@ -60,7 +63,7 @@ The task is a compliant head-patting arm. The FR3 has a wrist camera and a force
 
 What `launch/robot.launch.py` starts:
 - Gazebo with `world/project_world.sdf` (world `project_world`; a `conveyor` model with a `belt_slider` joint; a head carrying ArUco ID 0 from `model/head_marker`).
-- `robot_state_publisher`, a `ros_gz_sim create` spawn, and the controller spawners. The robot description is `urdf/project_fr3.urdf.xacro`, the project's copy of the franka xacro that adds the `camera_xyz`, `camera_fov` and `camera_image_width/height` args. The launch sets a 120° view at 960×720, mounted at `0 -0.12 0.09` from link 7, clear of the force sensor.
+- `robot_state_publisher`, a `ros_gz_sim create` spawn, and the controller spawners.
 - A `ros_gz_bridge` for these topics:
   - `/camera/image` and `/camera/camera_info`
   - `/world/project_world/pose/info`, as a TFMessage
@@ -82,27 +85,29 @@ The controller runs at 1 kHz, sends effort commands, and reads position and velo
    - `CONTACT` holds `pat_contact_force` within ±1 N for 0.5 s; it times out after 40 s.
    - Any force above `pat_max_force` sends the arm to `RETREATING` and then `ABORTED`.
    - A stale marker during an approach or a pat makes the arm return to the hover point.
-4. **Force loop.** The F/T reading is low-pass filtered and rotated into the base frame. In `CONTACT`, a damped admittance (gains `Mt_`, `KPt_`, `KDt_`) turns the force error into a bounded reference offset `z_tilde_`: at most 5 cm, and at most 1 mm/s along z. `Tg_` is the goal with that offset added.
-5. **Task-space inverse dynamics.** The loop is critically damped at `wn_=4` rad/s, rising to 8 rad/s in contact. It adds damped null-space torque and optional obstacle repulsion. Torques are clamped to the FR3 effort limits.
+4. **Force loop.** The F/T reading is low-pass filtered and mapped into the base frame by the adjoint. In `CONTACT`, a damped admittance (gains `Mt_`, `KPt_`, `KDt_`) turns the force error into a bounded reference offset `z_tilde_`: at most 5 cm, and at most 1 mm/s along z. `Tg_` is the goal with that offset added.
+5. **Task-space inverse dynamics.** The loop uses unit mass and the per-axis ex7 gains `p_gains` [80, 80, 80, 40, 40, 40] and `d_gains` [14, 14, 14, 10, 10, 10] from `config/controllers.yaml`. It adds damped null-space torque and optional obstacle repulsion. Torques are clamped to the FR3 effort limits.
 
-Every gain, force target and timing is a parameter in `config/controllers.yaml`, following the convention of the solution exercises. Do not hard-code tuning values in C++.
-- Task space: `task_frequency`, `contact_task_frequency`, `damping_ratio`
-- Force: `use_force_measurement` (can be toggled at runtime with `ros2 param set`), `admittance_mass`, `admittance_frequency`, `admittance_damping_ratio`, `selection_matrix`, and `desired_force` (used only when patting is off)
-- Visual servo: `visual_servo_enabled`, `marker_offset_z/y`, `camera_link`
-- Pat: `patting_enabled`, `pat_contact_offset`, `pat_contact_force`, `pat_max_force`, `pat_force_tolerance`, `pat_force_hold_duration`, `pat_contact_timeout`, `pat_descend_duration`, `pat_retreat_duration`
-- Obstacles: `obstacle_avoidance_enabled` (currently **false** by design; see below), `obstacle_*`
+Parameters live in `config/controllers.yaml`:
+- `visual_servo_enabled`, `marker_offset_z/y`, `camera_link`
+- `patting_enabled`, `pat_contact_offset`, `pat_contact_force`, `pat_max_force`
+- `obstacle_avoidance_enabled` (currently **false** by design; see below), `obstacle_*`
 
-The force/torque reading is rotated into the base frame, as in the ex7 solution.
+`use_force_measurement` can be toggled at runtime with `ros2 param set`. The `use_fake_wrench` path is declared but no subscriber is created in `project`.
 
 ### Roadmap and conventions
 
-- Shared packages (`franka_description`, `franka_kdl`, the exercises) match `upstream/solution`. Make project changes inside `project/`.
 - Development follows the order in `AGENTS.md`: sim, then motion, then visual servoing, then compliant patting, then obstacle avoidance (last).
 - The conveyor obstacle stays out of the world, and avoidance stays disabled, until patting is validated. Obstacle code that reads `/markers` remains in the controller, inactive.
 - Reuse the exercise solutions (`ex4`–`ex7`) rather than writing new code.
 - When behaviour or tuning changes, update `project/README.md` and the progress report in `project/AGENTS.md`.
 
-## Status (as of 2026-12-03)
+## Known issues (as of 2026-12-03)
 
-- A smoke test held the 10 N contact target for one full pat cycle (10.19 N peak, no abort). Repeatability over many cycles is unverified.
-- The obstacle stays out of the world, and avoidance stays disabled, until repeatable compliant contact is validated. `ros_ign_scene_bridge` is hard-coded to `obstacle_world`, so the project feeds obstacles from `/markers` (published by `scene_tf_bridge.py`) instead.
+- **The camera xacro args are ignored.** `project/launch/robot.launch.py` passes these args:
+  - `camera_fov:=2.094`
+  - `camera_image_width:=960` and `camera_image_height:=720`
+  - `camera_xyz:='0 -0.12 0.09'`
+
+  Commit `da0c73f` ("replaced exercises with solution exercises") replaced `franka_description`, and the current `effort_fr3_arm.urdf.xacro` no longer declares any of these args. It hard-codes a 1.047 rad FOV and 640×480 resolution, and the camera mount falls back to the default `0 -0.05 0.09`. The README claims of a 120° FOV and a camera clear of the force sensor do not hold until the args are restored in `franka_description` (`git show HEAD~1:franka_description/urdf/effort_fr3_arm.urdf.xacro` has the earlier version).
+- The 10 N contact target with a 12 N abort has not been validated in simulation yet.

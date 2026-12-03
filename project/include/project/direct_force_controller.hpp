@@ -5,6 +5,7 @@
 #include "franka_kdl/solver.hpp"
 
 #include <atomic>
+#include <limits>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -104,6 +105,9 @@ class DirectForceController : public controller_interface::ControllerInterface {
         Vector7d tau_; // torque command
         Vector7d tau_pos_;
         Vector7d tau_null_;
+        Vector7d q_posture_ = Vector7d::Zero();  // null-space posture reference (joints at activation)
+        double null_space_stiffness_{5.0};       // [Nm/rad]
+        double null_space_damping_{0.75};        // [Nm s/rad]
 
         // KDL variables
         KDL::JntSpaceInertiaMatrix M_kdl_;
@@ -133,9 +137,8 @@ class DirectForceController : public controller_interface::ControllerInterface {
         Eigen::Matrix<double, 6, 6> S_;
 
         // Gains, read from controllers.yaml in on_init()
-        double task_frequency_{4.0};          // free-motion task-space natural frequency [rad/s]
-        double contact_task_frequency_{8.0};  // task-space natural frequency during CONTACT [rad/s]
-        double damping_ratio_{1.0};           // task-space damping ratio
+        std::vector<double> p_gains_{80.0, 80.0, 80.0, 40.0, 40.0, 40.0};  // task-space stiffness (as in ex7)
+        std::vector<double> d_gains_{14.0, 14.0, 14.0, 10.0, 10.0, 10.0};  // task-space damping (as in ex7)
         double admittance_mass_{2.0};         // force-admittance virtual mass
         double admittance_frequency_{3.0};    // force-admittance natural frequency [rad/s]
         double admittance_damping_ratio_{0.8};
@@ -169,9 +172,14 @@ class DirectForceController : public controller_interface::ControllerInterface {
         double pat_contact_timeout_{40.0};
         double pat_descend_duration_{4.0};
         double pat_retreat_duration_{2.0};
-        double obstacle_influence_distance_{0.20};
-        double obstacle_repulsion_gain_{10.0};
-        double max_obstacle_torque_{10.0};
+        // ex6 potential field: K = k_rep * (1/D - 1/Q^2) / D^2, D = squared distance
+        double obstacle_influence_distance_{0.20};  // Q [m]
+        double obstacle_repulsion_gain_{1e-5};      // k_rep
+        double obstacle_margin_{0.06};              // link radius added to the box [m]
+        double max_obstacle_torque_{10.0};          // per-joint clamp [Nm]
+        double obstacle_min_distance_{std::numeric_limits<double>::infinity()};
+        unsigned int obstacle_min_segment_{0};  // chain segment closest to the obstacle
+        double obstacle_log_time_{0.0};
         KDL::Frame last_marker_pose_;
         KDL::Rotation visual_servo_orientation_;
         KDL::Vector visual_servo_target_position_;
@@ -195,7 +203,9 @@ class DirectForceController : public controller_interface::ControllerInterface {
         void marker_pose_callback(const std::shared_ptr<std_msgs::msg::Float64MultiArray> msg);
         void obstacle_marker_callback(
             const std::shared_ptr<visualization_msgs::msg::MarkerArray> msg);
-        bool compute_obstacle_repulsion(Vector7d& torque);
+        // Repulsion torques on the arm links (applied through the null space) and on the
+        // end-effector segment (applied directly). Returns false on a kinematics failure.
+        bool compute_obstacle_repulsion(Vector7d& link_torque, Vector7d& ee_torque);
 
         // Read joint states from the hardware state interface
         void updateJointStates();

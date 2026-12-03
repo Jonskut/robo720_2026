@@ -294,13 +294,6 @@ controller_interface::return_type DirectForceController::update(
         h_d_.setZero();
     }
 
-    // Task-space gains: critically damped, stiffer during contact
-    const double task_frequency =
-        patting_enabled_ && pat_phase_ == PatPhase::CONTACT ?
-            contact_task_frequency_ : task_frequency_;
-    Kp_ = Md_ * (task_frequency * task_frequency);
-    Kd_ = 2.0 * damping_ratio_ * (Kp_ * Md_).cwiseSqrt();
-
     if (use_force_measurement_.load()) {
         // Read the force measurement
         h_e_ = *rt_force_torque_.readFromRT()->get();
@@ -453,7 +446,10 @@ controller_interface::return_type DirectForceController::update(
         M_inv * J_.transpose() * task_solver.solve(TaskMatrix::Identity());
     const JointMatrix N =
         JointMatrix::Identity() - J_.transpose() * J_bar.transpose();
-    tau_null_ = N.transpose() * (-0.75 * q_dot_);
+    // Posture spring + damping, projected with the torque null-space projector N so it
+    // does not disturb the end-effector task. The spring gives the null space a
+    // stiffness, so obstacle repulsion shifts the elbow instead of making it drift.
+    tau_null_ = N * (null_space_stiffness_ * (q_posture_ - q_) - null_space_damping_ * q_dot_);
 
     // Task-space inverse dynamics (zero desired acceleration)
     x_dot_ = J_ * q_dot_;
@@ -468,11 +464,28 @@ controller_interface::return_type DirectForceController::update(
 
     tau_ = tau_pos_ + tau_null_;
     if (obstacle_avoidance_enabled_) {
-        Vector7d obstacle_torque;
-        if (!compute_obstacle_repulsion(obstacle_torque)) {
+        // ex6 potential field. Link repulsion goes through the dynamically consistent
+        // null space (N = I - J^T J_bar^T, so J_bar^T N = 0): the elbow moves clear of
+        // the box without disturbing the end-effector task. Repulsion on the
+        // end-effector segment is applied directly so the tool itself is pushed away.
+        Vector7d link_torque;
+        Vector7d ee_torque;
+        if (!compute_obstacle_repulsion(link_torque, ee_torque)) {
             return controller_interface::return_type::ERROR;
         }
+        const Vector7d obstacle_torque = N * link_torque + ee_torque;
         tau_ += obstacle_torque;
+        if (obstacle_torque.norm() > 0.05 && elapsed_time_ - obstacle_log_time_ >= 1.0) {
+            obstacle_log_time_ = elapsed_time_;
+            RCLCPP_INFO(
+                get_node()->get_logger(),
+                "Obstacle avoidance active (%s): clearance %.3f m at %s, "
+                "repulsion torque %.2f Nm, q [%.2f %.2f %.2f %.2f %.2f %.2f %.2f]",
+                phase_name(pat_phase_), obstacle_min_distance_,
+                chain_.getSegment(obstacle_min_segment_).getName().c_str(),
+                obstacle_torque.norm(),
+                q_(0), q_(1), q_(2), q_(3), q_(4), q_(5), q_(6));
+        }
     }
 
     constexpr std::array<double, NUM_JOINTS> kJointEffortLimits{
@@ -517,10 +530,8 @@ CallbackReturn DirectForceController::on_init() {
         pat_descend_duration_ = auto_declare<double>("pat_descend_duration", 4.0);
         pat_retreat_duration_ = auto_declare<double>("pat_retreat_duration", 2.0);
 
-        task_frequency_ = auto_declare<double>("task_frequency", task_frequency_);
-        contact_task_frequency_ =
-            auto_declare<double>("contact_task_frequency", contact_task_frequency_);
-        damping_ratio_ = auto_declare<double>("damping_ratio", damping_ratio_);
+        p_gains_ = auto_declare<std::vector<double>>("p_gains", p_gains_);
+        d_gains_ = auto_declare<std::vector<double>>("d_gains", d_gains_);
         admittance_mass_ = auto_declare<double>("admittance_mass", admittance_mass_);
         admittance_frequency_ =
             auto_declare<double>("admittance_frequency", admittance_frequency_);
@@ -531,15 +542,18 @@ CallbackReturn DirectForceController::on_init() {
         desired_force_ = auto_declare<std::vector<double>>("desired_force", desired_force_);
         use_force_measurement_.store(auto_declare<bool>("use_force_measurement", true));
 
-        if (selection_matrix_.size() != NUM_TASK || desired_force_.size() != NUM_TASK) {
+        if (selection_matrix_.size() != NUM_TASK || desired_force_.size() != NUM_TASK ||
+            p_gains_.size() != NUM_TASK || d_gains_.size() != NUM_TASK) {
             RCLCPP_ERROR(
                 get_node()->get_logger(),
-                "selection_matrix and desired_force must have %zu elements", NUM_TASK);
+                "p_gains, d_gains, selection_matrix and desired_force must have %zu elements",
+                NUM_TASK);
             return CallbackReturn::ERROR;
         }
         const auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
-        if (!positive(task_frequency_) || !positive(contact_task_frequency_) ||
-            !positive(damping_ratio_) || !positive(admittance_mass_) ||
+        if (!std::all_of(p_gains_.begin(), p_gains_.end(), positive) ||
+            !std::all_of(d_gains_.begin(), d_gains_.end(), positive) ||
+            !positive(admittance_mass_) ||
             !positive(admittance_frequency_) || !positive(admittance_damping_ratio_) ||
             !positive(pat_force_tolerance_) || !positive(pat_force_hold_duration_) ||
             !positive(pat_contact_timeout_) || !positive(pat_descend_duration_) ||
@@ -549,8 +563,18 @@ CallbackReturn DirectForceController::on_init() {
         }
         obstacle_influence_distance_ =
             auto_declare<double>("obstacle_influence_distance", 0.25);
-        obstacle_repulsion_gain_ = auto_declare<double>("obstacle_repulsion_gain", 10.0);
+        obstacle_repulsion_gain_ =
+            auto_declare<double>("obstacle_repulsion_gain", obstacle_repulsion_gain_);
+        obstacle_margin_ = auto_declare<double>("obstacle_margin", obstacle_margin_);
         max_obstacle_torque_ = auto_declare<double>("max_obstacle_torque", 10.0);
+        null_space_stiffness_ =
+            auto_declare<double>("null_space_stiffness", null_space_stiffness_);
+        null_space_damping_ = auto_declare<double>("null_space_damping", null_space_damping_);
+        if (!std::isfinite(null_space_stiffness_) || null_space_stiffness_ < 0.0 ||
+            !std::isfinite(null_space_damping_) || null_space_damping_ < 0.0) {
+            RCLCPP_ERROR(get_node()->get_logger(), "Null-space gains must be non-negative");
+            return CallbackReturn::ERROR;
+        }
 
         if (!std::isfinite(marker_offset_z_) || marker_offset_z_ <= 0.0 ||
             !std::isfinite(marker_offset_y_) ||
@@ -561,6 +585,7 @@ CallbackReturn DirectForceController::on_init() {
             !std::isfinite(obstacle_influence_distance_) ||
             obstacle_influence_distance_ <= 0.0 ||
             !std::isfinite(obstacle_repulsion_gain_) || obstacle_repulsion_gain_ < 0.0 ||
+            !std::isfinite(obstacle_margin_) || obstacle_margin_ < 0.0 ||
             !std::isfinite(max_obstacle_torque_) || max_obstacle_torque_ <= 0.0) {
             RCLCPP_ERROR(get_node()->get_logger(), "Invalid visual servo or obstacle parameters");
             return CallbackReturn::ERROR;
@@ -735,6 +760,7 @@ CallbackReturn DirectForceController::on_activate(
     for (std::size_t i = 0; i < NUM_JOINTS; ++i) {
         q_kdl_(i) = position_interface_vals_(i);
     }
+    q_posture_ = position_interface_vals_;
     if (solver_->computeFK(q_kdl_, x_kdl_) < 0) {
         RCLCPP_ERROR(get_node()->get_logger(), "Failed to compute initial end-effector pose");
         return CallbackReturn::ERROR;
@@ -766,7 +792,15 @@ CallbackReturn DirectForceController::on_activate(
 
     // Force admittance: virtual mass Mt, stiffness KPt, damping KDt
     Mt_ = admittance_mass_ * Eigen::Matrix<double, 6, 6>::Identity();
+    // Task-space inverse dynamics: unit mass, per-axis gains from p_gains/d_gains
     Md_.setIdentity();
+    Kp_.setZero();
+    Kd_.setZero();
+    for (std::size_t i = 0; i < NUM_TASK; ++i) {
+        Kp_(i, i) = p_gains_[i];
+        Kd_(i, i) = d_gains_[i];
+    }
+
     KPt_ = (admittance_frequency_ * admittance_frequency_) *
         Eigen::Matrix<double, 6, 6>::Identity();
     KDt_ = 2.0 * admittance_damping_ratio_ * (KPt_ * Mt_).cwiseSqrt();
@@ -929,48 +963,71 @@ void DirectForceController::obstacle_marker_callback(
     rt_obstacles_.writeFromNonRT(obstacles);
 }
 
-bool DirectForceController::compute_obstacle_repulsion(Vector7d& torque) {
-    torque.setZero();
+bool DirectForceController::compute_obstacle_repulsion(
+    Vector7d& link_torque, Vector7d& ee_torque) {
+    // Potential field from the ex6 solution (PFEffortController), applied to box
+    // obstacles. For a point p on the arm with squared distance D to the box surface
+    // (box inflated by obstacle_margin_ to account for link thickness):
+    //   K = k_rep * (1/D - 1/Q^2) / D^2,   tau = K * J_p^T * 2 d   (for D < Q^2)
+    // where d is the vector from the closest box point to p and J_p is the point's
+    // translational Jacobian. Each segment is sampled along its length and the closest
+    // sample is used, so the forearm is covered and not only the joint origins.
+    link_torque.setZero();
+    ee_torque.setZero();
+    obstacle_min_distance_ = std::numeric_limits<double>::infinity();
     const auto* obstacle_buffer = rt_obstacles_.readFromRT();
     if (obstacle_buffer == nullptr || !*obstacle_buffer) {
         return true;
     }
 
+    const double Q2 = obstacle_influence_distance_ * obstacle_influence_distance_;
+    constexpr double kMinSquaredDistance = 1e-4;  // 1 cm: bounds K inside the margin
+    const unsigned int num_segments = chain_.getNrOfSegments();
+
     for (const auto& obstacle : **obstacle_buffer) {
         const KDL::Rotation world_to_obstacle = obstacle.orientation.Inverse();
         const KDL::Vector half_size(
-            obstacle.half_size.x() + 0.06,
-            obstacle.half_size.y() + 0.06,
-            obstacle.half_size.z() + 0.06);
-        KDL::Vector segment_start = KDL::Vector::Zero();
-        for (unsigned int segment = 0; segment < chain_.getNrOfSegments(); ++segment) {
+            obstacle.half_size.x() + obstacle_margin_,
+            obstacle.half_size.y() + obstacle_margin_,
+            obstacle.half_size.z() + obstacle_margin_);
+
+        // Note: KDL's JntToCart/JntToJac with segment number n give the frame/Jacobian at
+        // the tip of the first n segments, so segment k ends at FK(k + 1).
+        KDL::Frame first_pose;
+        if (solver_->computeFK(q_kdl_, first_pose, 1) < 0) {
+            RCLCPP_ERROR(get_node()->get_logger(), "Failed obstacle-avoidance FK");
+            return false;
+        }
+        KDL::Vector segment_start = first_pose.p;  // skip segment 0 (fixed table-to-link0)
+        for (unsigned int segment = 1; segment < num_segments; ++segment) {
             KDL::Frame segment_pose;
-            if (solver_->computeFK(q_kdl_, segment_pose, static_cast<int>(segment)) < 0) {
+            if (solver_->computeFK(q_kdl_, segment_pose, static_cast<int>(segment + 1)) < 0) {
                 RCLCPP_ERROR(get_node()->get_logger(), "Failed obstacle-avoidance FK");
                 return false;
             }
 
+            const bool is_ee_segment = segment + 1 == num_segments;
             KDL::Vector segment_end = segment_pose.p;
-            if (segment + 1 == chain_.getNrOfSegments()) {
+            if (is_ee_segment) {
+                // Extend past the flange to cover the force/torque sensor tool
                 segment_end += segment_pose.M * KDL::Vector(0.0, 0.0, 0.09);
             }
-            double closest_distance = std::numeric_limits<double>::infinity();
+
+            double closest_D = std::numeric_limits<double>::infinity();
             KDL::Vector closest_point;
-            KDL::Vector closest_delta_local;
+            KDL::Vector closest_d;  // world-frame vector from box surface to the point
             for (int sample = 0; sample <= 8; ++sample) {
                 const double t = static_cast<double>(sample) / 8.0;
-                const KDL::Vector point_world =
-                    segment_start + (segment_end - segment_start) * t;
-                const KDL::Vector point_local =
-                    world_to_obstacle * (point_world - obstacle.center);
+                const KDL::Vector point = segment_start + (segment_end - segment_start) * t;
+                const KDL::Vector point_local = world_to_obstacle * (point - obstacle.center);
                 const KDL::Vector nearest_local(
                     std::clamp(point_local.x(), -half_size.x(), half_size.x()),
                     std::clamp(point_local.y(), -half_size.y(), half_size.y()),
                     std::clamp(point_local.z(), -half_size.z(), half_size.z()));
-                KDL::Vector delta_local = point_local - nearest_local;
-                double distance = delta_local.Norm();
+                KDL::Vector d_local = point_local - nearest_local;
 
-                if (distance < 1e-6) {
+                if (d_local.Norm() < 1e-6) {
+                    // Inside the inflated box: push out through the nearest face
                     const double margins[] = {
                         half_size.x() - std::abs(point_local.x()),
                         half_size.y() - std::abs(point_local.y()),
@@ -980,53 +1037,61 @@ bool DirectForceController::compute_obstacle_repulsion(Vector7d& torque) {
                     const double coordinates[] = {
                         point_local.x(), point_local.y(), point_local.z()};
                     const double sign = coordinates[axis] < 0.0 ? -1.0 : 1.0;
-                    const double escape_distance = std::max(*nearest_face, 0.01);
-                    delta_local = KDL::Vector(
-                        axis == 0 ? sign * escape_distance : 0.0,
-                        axis == 1 ? sign * escape_distance : 0.0,
-                        axis == 2 ? sign * escape_distance : 0.0);
-                    distance = delta_local.Norm();
+                    d_local = KDL::Vector(
+                        axis == 0 ? sign * 0.01 : 0.0,
+                        axis == 1 ? sign * 0.01 : 0.0,
+                        axis == 2 ? sign * 0.01 : 0.0);
                 }
 
-                if (distance < closest_distance) {
-                    closest_distance = distance;
-                    closest_point = point_world;
-                    closest_delta_local = delta_local;
+                const double D = KDL::dot(d_local, d_local);
+                if (D < closest_D) {
+                    closest_D = D;
+                    closest_point = point;
+                    closest_d = obstacle.orientation * d_local;
                 }
             }
-
             segment_start = segment_end;
-            if (closest_distance >= obstacle_influence_distance_) {
+
+            if (std::sqrt(closest_D) < obstacle_min_distance_) {
+                obstacle_min_distance_ = std::sqrt(closest_D);
+                obstacle_min_segment_ = segment;
+            }
+            if (closest_D >= Q2) {
                 continue;
             }
-            const double force_magnitude = obstacle_repulsion_gain_ *
-                (obstacle_influence_distance_ - closest_distance) /
-                obstacle_influence_distance_;
-            const KDL::Vector force_kdl = obstacle.orientation *
-                (closest_delta_local * (force_magnitude / closest_distance));
-            const Eigen::Vector3d force(force_kdl.x(), force_kdl.y(), force_kdl.z());
+            const double D = std::max(closest_D, kMinSquaredDistance);
+            const double K = obstacle_repulsion_gain_ * (1.0 / D - 1.0 / Q2) / (D * D);
 
             KDL::Jacobian jacobian(NUM_JOINTS);
-            if (solver_->compute_jac(
-                    q_kdl_, jacobian, static_cast<int>(segment)) < 0) {
+            if (solver_->compute_jac(q_kdl_, jacobian, static_cast<int>(segment + 1)) < 0) {
                 RCLCPP_ERROR(get_node()->get_logger(), "Failed obstacle-avoidance Jacobian");
                 return false;
             }
+            // Translational Jacobian of the sampled point (shifted from the segment frame)
             const KDL::Vector offset = closest_point - segment_pose.p;
             Eigen::Matrix3d offset_skew;
             offset_skew << 0.0, -offset.z(), offset.y(),
                 offset.z(), 0.0, -offset.x(),
                 -offset.y(), offset.x(), 0.0;
             const Eigen::Matrix<double, 3, NUM_JOINTS> point_jacobian =
-                jacobian.data.topRows(3) -
-                offset_skew * jacobian.data.bottomRows(3);
-            torque += point_jacobian.transpose() * force;
+                jacobian.data.topRows(3) - offset_skew * jacobian.data.bottomRows(3);
+            const Eigen::Vector3d gradient(
+                2.0 * closest_d.x(), 2.0 * closest_d.y(), 2.0 * closest_d.z());
+
+            const Vector7d torque = K * point_jacobian.transpose() * gradient;
+            if (is_ee_segment) {
+                ee_torque += torque;
+            } else {
+                link_torque += torque;
+            }
         }
     }
 
     for (std::size_t joint = 0; joint < NUM_JOINTS; ++joint) {
-        torque(joint) = std::clamp(
-            torque(joint), -max_obstacle_torque_, max_obstacle_torque_);
+        link_torque(joint) =
+            std::clamp(link_torque(joint), -max_obstacle_torque_, max_obstacle_torque_);
+        ee_torque(joint) =
+            std::clamp(ee_torque(joint), -max_obstacle_torque_, max_obstacle_torque_);
     }
     return true;
 }

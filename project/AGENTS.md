@@ -122,7 +122,7 @@ Progress report (2026-12-03)
   project now uses its own `urdf/project_fr3.urdf.xacro` with the camera
   arguments. Do not edit `franka_description` for project needs.
 - `DirectForceController` follows the solution conventions: gains
-  (`task_frequency`, `contact_task_frequency`, `damping_ratio`, `admittance_*`),
+  (`p_gains`, `d_gains`, `admittance_*`),
   `selection_matrix`, `desired_force`, pat timings and `use_force_measurement`
   are YAML parameters, with defaults equal to the previous hard-coded values.
   The unused fake-wrench path was removed, and the wrench is rotated into the
@@ -131,3 +131,55 @@ Progress report (2026-12-03)
 - Smoke test after the update: a full pat cycle completed, holding the 10 N
   contact target with a 10.19 N peak and no abort. Repeatability over many
   cycles is still unverified.
+- Task-space gains raised to the ex7 solution levels: `p_gains`
+  [80, 80, 80, 40, 40, 40] and `d_gains` [14, 14, 14, 10, 10, 10], replacing
+  the 4 rad/s (8 rad/s in contact) critically damped gains. A 120 s smoke test
+  completed two full pat cycles, holding 10 N with a 9.5 N peak and no aborts;
+  the approach settles in about 2.6 s.
+
+Progress report (2026-12-03, obstacle avoidance step 1)
+
+- Scene: the belt is widened to 0.57 m toward the robot, and a red obstacle box
+  (0.12 x 0.16 x 0.47 m, top z 1.30 m) rides on it between the robot and the
+  head, 0.15 m to the side of the forearm. `scene_tf_bridge.py` publishes its TF
+  and a `/markers` cube (ns `project_scene`, id 2). Bridge fix: Gazebo pose/info
+  gives link poses relative to the model, so the bridge now composes
+  conveyor * link. It used to add the belt offset twice, up to 2 cm of error.
+- Controller: obstacle repulsion is now the ex6 potential field
+  (`obstacle_repulsion_gain` k_rep 4e-6, `obstacle_influence_distance` Q 0.20 m,
+  `obstacle_margin` 0.06 m, `max_obstacle_torque` 5 Nm), evaluated at sampled
+  points along every link. Link repulsion goes through the null-space projector N;
+  tool repulsion is applied directly. Fixed a KDL off-by-one (FK/Jacobian with
+  segment number n is the tip of segment n-1). A null-space posture spring
+  (`null_space_stiffness` 5) was added: without it, repulsion made the joints
+  drift (q7 up to 2.9 rad), and contact aborted at 24 N. The null-space torque
+  now uses N instead of N^T.
+- Result: with avoidance off, the forearm comes within 0-2.2 cm of the 6 cm link
+  margin during each pat. With it on, two 130 s runs each completed two full pats
+  (peaks 9.55-9.59 N, no aborts), with 2.2-3.6 cm of margin kept during contact
+  (elbow self-motion q1/q3/q5 of about 0.17/-0.19/0.22 rad).
+- Limitation found: the FR3's elbow self-motion only buys about 2 cm near the pat
+  pose (the wrist is pinned), so a box directly under the forearm makes the pat
+  pose infeasible. The current box only threatens the links; it never blocks the
+  end-effector's path.
+
+Next steps for obstacle avoidance
+
+1. Make the box block the approach path, so the arm must deviate around it. The
+   end effector must then avoid it too: add the ex6 field (or the ex6
+   pf_velocity idea) to the visual-servo target, deflecting the slew-limited
+   target around the inflated box, instead of relying on joint torques fighting
+   the stiff task controller.
+2. That needs a start pose on the far side of the box (e.g. joint1 rotated) from
+   which the head is still visible. The box will occlude the marker during part
+   of the approach (the camera sits at about the end-effector's height), so the
+   approach must ride through occlusion on the last measured marker pose. Check
+   the 6 s stale timeout and the SEARCHING hold behaviour.
+3. Optionally make the obstacle really move: a larger conveyor amplitude, or the
+   box on its own carriage, so that it sweeps through the arm's workspace.
+4. Tidy-ups: the box size is duplicated between the SDF and
+   `scene_tf_bridge.py`; the head's RViz marker uses 0.15 m instead of its 0.4 m
+   diameter; the tool starts about 7 cm from the inflated box (3-4 Nm of
+   repulsion at activation); the ArUco preview window crashed once with an X11
+   MIT-SHM error (consider `show_image: false` in the launch).
+

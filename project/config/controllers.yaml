@@ -26,10 +26,13 @@ direct_force_controller:
     root_link: base
     tip_link: fr3_link8
 
-    # Task-space inverse dynamics (critically damped; stiffer while in contact)
-    task_frequency: 4.0          # rad/s
-    contact_task_frequency: 8.0  # rad/s
-    damping_ratio: 1.0
+    # Task-space inverse dynamics gains [x, y, z, rx, ry, rz], same as the ex7 solution
+    p_gains: [80.0, 80.0, 80.0, 40.0, 40.0, 40.0]
+    d_gains: [14.0, 14.0, 14.0, 10.0, 10.0, 10.0]
+
+    # Null-space posture spring toward the joint configuration at activation
+    null_space_stiffness: 5.0    # Nm/rad
+    null_space_damping: 0.75     # Nm s/rad
 
     # Force admittance (ex7 direct force control)
     use_force_measurement: true  # can be toggled at runtime with ros2 param set
@@ -56,8 +59,11 @@ direct_force_controller:
     pat_descend_duration: 4.0      # s
     pat_retreat_duration: 2.0      # s
 
-    # Obstacle avoidance (ex6) -- intentionally disabled until the final step
-    obstacle_avoidance_enabled: false
-    obstacle_influence_distance: 0.20
-    obstacle_repulsion_gain: 10.0
-    max_obstacle_torque: 10.0
+    # Obstacle avoidance (ex6 potential field) against the box on the conveyor.
+    # K = k_rep * (1/D - 1/Q^2) / D^2 with D the squared distance from the arm to the
+    # box inflated by obstacle_margin. Link repulsion acts in the null space.
+    obstacle_avoidance_enabled: true
+    obstacle_influence_distance: 0.20  # Q [m]
+    obstacle_repulsion_gain: 4.0e-6    # k_rep
+    obstacle_margin: 0.06              # link radius [m]
+    max_obstacle_torque: 5.0           # per-joint clamp [Nm]

@@ -52,6 +52,12 @@ def _compose(left, right):
     return result
 
 
+# Obstacle box on the belt; keep in sync with obstacle_link in world/project_world.sdf.
+# DirectForceController reads it from /markers (ns "project_scene", CUBE, id 2).
+OBSTACLE_MARKER_ID = 2
+OBSTACLE_SIZE = (0.12, 0.16, 0.47)
+
+
 class SceneTfBridge(Node):
     def __init__(self):
         super().__init__("scene_tf_bridge")
@@ -66,7 +72,7 @@ class SceneTfBridge(Node):
             transform.child_frame_id: transform.transform
             for transform in message.transforms
         }
-        required = ("conveyor", "belt_link", "head_0_link")
+        required = ("conveyor", "belt_link", "head_0_link", "obstacle_link")
         if any(frame not in poses for frame in required):
             return
 
@@ -74,7 +80,9 @@ class SceneTfBridge(Node):
         relationships = (
             ("world", "conveyor", poses["conveyor"]),
             ("conveyor", "belt_link", poses["belt_link"]),
-            ("belt_link", "head_0_link", poses["head_0_link"]),
+            # Gazebo reports link poses relative to their model, not their parent link
+            ("conveyor", "head_0_link", poses["head_0_link"]),
+            ("conveyor", "obstacle_link", poses["obstacle_link"]),
         )
         transforms = []
         for parent, child, transform in relationships:
@@ -86,8 +94,8 @@ class SceneTfBridge(Node):
             transforms.append(stamped)
         self._tf_pub.publish(TFMessage(transforms=transforms))
 
-        belt_pose = _compose(poses["conveyor"], poses["belt_link"])
-        head_pose = _compose(belt_pose, poses["head_0_link"])
+        head_pose = _compose(poses["conveyor"], poses["head_0_link"])
+        obstacle_pose = _compose(poses["conveyor"], poses["obstacle_link"])
         markers = MarkerArray(
             markers=[
                 self._marker(
@@ -96,6 +104,13 @@ class SceneTfBridge(Node):
                     head_pose,
                     (0.15, 0.15, 0.14),
                     (0.72, 0.48, 0.34),
+                ),
+                self._marker(
+                    OBSTACLE_MARKER_ID,
+                    Marker.CUBE,
+                    obstacle_pose,
+                    OBSTACLE_SIZE,
+                    (0.7, 0.15, 0.15),
                 ),
             ]
         )

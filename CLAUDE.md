@@ -23,9 +23,10 @@ source install/setup.bash
 ros2 launch project robot.launch.py
 ```
 
-- Some builds were run from the wrong directory and left stray `build/`, `install/` and `log/` directories inside `src/robo720_2026/` and `src/robo720_2026/project/`. The repo-root `install/` is even committed. `.gitignore` covers `build/` and `log/` but not `install/`. If anyone sourced the nested `install/setup.bash`, it shadows the real overlay; open a fresh terminal to clear it.
+- Builds run from the wrong directory leave `build/`, `install/` and `log/` inside the repo. `.gitignore` ignores them (`**/build`, `**/install`, `**/log`); delete any that appear. A sourced nested `install/setup.bash` shadows the real overlay; open a fresh terminal to clear it.
 - Rebuild after changing `config/`, `launch/`, `world/` or `model/`. `project` installs them by copy, without `--symlink-install`.
-- The repo has no unit tests. To verify a change, launch the simulation and watch the controller logs: the phase transitions and the force abort messages.
+- The repo has no unit tests. To verify a change, launch the simulation and watch the logs: the conveyor driver's progress and stop message, the controller's `Obstacle avoidance active` lines, the pat phase transitions and the force abort messages. A full scenario (belt run, box pass, stop, two or three pats) takes about 150 s.
+- To test without disturbing a running simulation, isolate the launch: `ROS_DOMAIN_ID=77 IGN_PARTITION=test GZ_PARTITION=test ros2 launch project robot.launch.py`. Make sure no stale `ign gazebo` server is left over from an earlier run.
 - Exercise launches, from each exercise's `README.md`:
   - `ros2 launch ex3 robot.launch.py`
   - `ros2 launch ex4 {gc_pd,joint_velocity_controller,kinematic_controller}.launch.py`
@@ -62,16 +63,17 @@ The task is a compliant head-patting arm. The FR3 has a wrist camera and a force
 **Hard rule:** `project/DirectForceController` (`src/direct_force_controller.cpp`) is the only arm command controller; it runs alongside `joint_state_broadcaster`. Never add or spawn a second arm command controller. Put new features inside this controller.
 
 What `launch/robot.launch.py` starts:
-- Gazebo with `world/project_world.sdf` (world `project_world`; a `conveyor` model with a `belt_slider` joint; a head carrying ArUco ID 0 from `model/head_marker`).
-- `robot_state_publisher`, a `ros_gz_sim create` spawn, and the controller spawners.
+- Gazebo with `world/project_world.sdf` (world `project_world`). The `conveyor` model has a prismatic `belt_slider` joint (along +y, 0 to 1.2 m). Fixed to the belt are a head (`head_0_link`, carrying ArUco ID 0 from `model/head_marker`) and, 0.45 m ahead of it, a red obstacle box (`obstacle_link`, 0.10 x 0.10 x 0.52 m, top at z 1.35 m, turned 45 degrees).
+- The robot description `urdf/project_fr3.urdf.xacro`: a project-local copy of `franka_description`'s xacro that adds the `camera_xyz`, `camera_fov` and `camera_image_width/height` args.
+- `robot_state_publisher`, a `ros_gz_sim create` spawn, and the controller spawners. The arm starts at the hover spot (flange at (0.72, 0, 1.38) m, `config/initial_positions.yaml`).
 - A `ros_gz_bridge` for these topics:
   - `/camera/image` and `/camera/camera_info`
   - `/world/project_world/pose/info`, as a TFMessage
   - `/model/conveyor/joint/belt_slider/cmd_pos`
   - `/sensor_joint/force_torque`
-- `scripts/pose_estimate.py`: OpenCV ArUco detection (`DICT_4X4_50`, marker 0.1071 m). It publishes `/marker_pose` as a `Float64MultiArray` of 12 values, the row-major R followed by t, giving the marker pose in the camera optical frame.
-- `scripts/conveyor_driver.py`: a sinusoidal conveyor command, 0.02 m amplitude over a 60 s period.
-- `scripts/scene_tf_bridge.py`: republishes the Gazebo world poses to `/tf` and `/markers` for RViz.
+- `scripts/pose_estimate.py`: OpenCV ArUco detection (`DICT_4X4_50`, marker 0.1071 m). It publishes `/marker_pose` as a `Float64MultiArray` of 12 values, the row-major R followed by t, giving the marker pose in the camera optical frame. An empty array means no detection. The preview window is off (`show_image: false`), because it crashed on X11.
+- `scripts/conveyor_driver.py`: it waits until `direct_force_controller` is active and moves the belt at 0.05 m/s. It stops once the box is 0.35 m past the hover spot and the tag is detected and reachable: the hover point above the measured marker, found through TF from the camera frame, lies 0.30-0.80 m from the base axis. It then latches `/conveyor/stopped` (std_msgs/Bool, transient local). It runs on wall time, because nothing bridges `/clock`; a node with `use_sim_time` and a timer never ticks here.
+- `scripts/scene_tf_bridge.py`: republishes the Gazebo poses to `/tf` and `/markers`. Gazebo reports link poses relative to the model, so it composes conveyor * link. The box is the `/markers` cube with ns `project_scene` and id 2, which the controller and the conveyor driver read. Its size is duplicated from the SDF.
 - RViz with `config/config.rviz`.
 
 ### What the controller does
@@ -81,33 +83,34 @@ The controller runs at 1 kHz, sends effort commands, and reads position and velo
 1. **Marker pose.** FK on the camera chain (`base` to `fr3_camera_link_optical`) gives the base-to-camera transform, which is composed with the marker pose from `/marker_pose`. The result is low-pass filtered (α=0.35). Jumps over 0.08 m are rejected, but the filter re-baselines after five consecutive rejections or after a reacquisition. The marker counts as stale after a timeout.
 2. **Visual-servo target.** The target is the marker position plus (0, `marker_offset_y`, z-offset), with a fixed downward tool orientation. The target moves at most 0.15 m/s.
 3. **Pat state machine** (`PatPhase`):
+   - In `SEARCHING` the arm holds the goal pose, which defaults to the pose at activation, and stays stiff. It moves to `APPROACHING` only when the marker is fresh and, with `wait_for_conveyor`, after `/conveyor/stopped` is true.
    - `SEARCHING` to `APPROACHING` to `WAITING` to `DESCENDING` (4 s down to `pat_contact_offset`) to `CONTACT` to `RETREATING` (2 s).
    - `CONTACT` holds `pat_contact_force` within ±1 N for 0.5 s; it times out after 40 s.
    - Any force above `pat_max_force` sends the arm to `RETREATING` and then `ABORTED`.
    - A stale marker during an approach or a pat makes the arm return to the hover point.
-4. **Force loop.** The F/T reading is low-pass filtered and mapped into the base frame by the adjoint. In `CONTACT`, a damped admittance (gains `Mt_`, `KPt_`, `KDt_`) turns the force error into a bounded reference offset `z_tilde_`: at most 5 cm, and at most 1 mm/s along z. `Tg_` is the goal with that offset added.
-5. **Task-space inverse dynamics.** The loop uses unit mass and the per-axis ex7 gains `p_gains` [80, 80, 80, 40, 40, 40] and `d_gains` [14, 14, 14, 10, 10, 10] from `config/controllers.yaml`. It adds damped null-space torque and optional obstacle repulsion. Torques are clamped to the FR3 effort limits.
+4. **Force loop.** The F/T reading is low-pass filtered and rotated into the base frame, as in ex7. In `CONTACT`, a damped admittance (gains `Mt_`, `KPt_`, `KDt_`) turns the force error into a bounded reference offset `z_tilde_`: at most 5 cm, and at most 1 mm/s along z. `Tg_` is the goal with that offset added.
+5. **Task-space inverse dynamics.** The loop uses unit mass and the per-axis ex7 gains `p_gains` [80, 80, 80, 40, 40, 40] and `d_gains` [14, 14, 14, 10, 10, 10] from `config/controllers.yaml`. The null-space torque is a posture spring toward the activation pose, projected with N = I - Jᵀ J̄ᵀ, the dynamically consistent projector. Torques are clamped to the FR3 effort limits.
+6. **Obstacle avoidance (ex6 potential field).** Every link is sampled along its length against the box, inflated by `obstacle_margin`. With D the squared distance, K = k (1/D - 1/Q²)/D².
+   - Link repulsion K J_pᵀ 2d goes through N, with gain `obstacle_repulsion_gain`.
+   - The tool segment and the camera point get K 2d as a task-space acceleration added to the tracking law, with gain `obstacle_ee_repulsion_gain`. This makes the tool step aside.
+   - KDL pitfall: `JntToCart`/`JntToJac` with segment number n give the tip of segment n-1.
 
 Parameters live in `config/controllers.yaml`:
 - `visual_servo_enabled`, `marker_offset_z/y`, `camera_link`
 - `patting_enabled`, `pat_contact_offset`, `pat_contact_force`, `pat_max_force`
-- `obstacle_avoidance_enabled` (currently **false** by design; see below), `obstacle_*`
+- `null_space_stiffness/damping`, the admittance parameters, `selection_matrix`
+- `wait_for_conveyor`, `obstacle_avoidance_enabled` (true), `obstacle_*`
 
-`use_force_measurement` can be toggled at runtime with `ros2 param set`. The `use_fake_wrench` path is declared but no subscriber is created in `project`.
+`use_force_measurement` can be toggled at runtime with `ros2 param set`.
 
 ### Roadmap and conventions
 
 - Development follows the order in `AGENTS.md`: sim, then motion, then visual servoing, then compliant patting, then obstacle avoidance (last).
-- The conveyor obstacle stays out of the world, and avoidance stays disabled, until patting is validated. Obstacle code that reads `/markers` remains in the controller, inactive.
+- All roadmap steps are implemented. Remaining ideas and tidy-ups are listed under "Next steps" at the end of `AGENTS.md`.
 - Reuse the exercise solutions (`ex4`–`ex7`) rather than writing new code.
 - When behaviour or tuning changes, update `project/README.md` and the progress report in `project/AGENTS.md`.
 
 ## Known issues (as of 2026-12-03)
 
-- **The camera xacro args are ignored.** `project/launch/robot.launch.py` passes these args:
-  - `camera_fov:=2.094`
-  - `camera_image_width:=960` and `camera_image_height:=720`
-  - `camera_xyz:='0 -0.12 0.09'`
-
-  Commit `da0c73f` ("replaced exercises with solution exercises") replaced `franka_description`, and the current `effort_fr3_arm.urdf.xacro` no longer declares any of these args. It hard-codes a 1.047 rad FOV and 640×480 resolution, and the camera mount falls back to the default `0 -0.05 0.09`. The README claims of a 120° FOV and a camera clear of the force sensor do not hold until the args are restored in `franka_description` (`git show HEAD~1:franka_description/urdf/effort_fr3_arm.urdf.xacro` has the earlier version).
-- The 10 N contact target with a 12 N abort has not been validated in simulation yet.
+- The box is turned 45 degrees on purpose. A flat face approaching the tool head-on gives a repulsion along the travel direction only, so the field drags the tool along in front of the box instead of moving it aside.
+- The FR3's elbow self-motion buys only about 2 cm near the pat pose, so link-only avoidance cannot clear a box placed directly under the forearm.

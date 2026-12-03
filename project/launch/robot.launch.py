@@ -156,9 +156,13 @@ def generate_launch_description():
                 "dictionary": "DICT_4X4_50",
                 "marker_id": 0,
                 "marker_length_m": 0.1071,
+                # The OpenCV preview window can crash on X11 (MIT-SHM BadAccess)
+                "show_image": False,
             }
         ],
     )
+    # Moves the box and head along the belt; stops once the box is past the
+    # hover spot and the tag is reachable, then latches /conveyor/stopped
     conveyor_driver = Node(
         package="project",
         executable="conveyor_driver.py",

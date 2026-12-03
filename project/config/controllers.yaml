@@ -59,11 +59,19 @@ direct_force_controller:
     pat_descend_duration: 4.0      # s
     pat_retreat_duration: 2.0      # s
 
+    # Patting starts only after conveyor_driver.py latches /conveyor/stopped true
+    # (box past the hover spot, tag detected and reachable). Until then the arm
+    # holds its start pose, the hover spot above the belt.
+    wait_for_conveyor: true
+
     # Obstacle avoidance (ex6 potential field) against the box on the conveyor.
     # K = k_rep * (1/D - 1/Q^2) / D^2 with D the squared distance from the arm to the
-    # box inflated by obstacle_margin. Link repulsion acts in the null space.
+    # box inflated by obstacle_margin. Link repulsion acts in the null space; the
+    # tool (and wrist camera) gets the same field as a task-space acceleration.
     obstacle_avoidance_enabled: true
     obstacle_influence_distance: 0.20  # Q [m]
-    obstacle_repulsion_gain: 4.0e-6    # k_rep
+    obstacle_repulsion_gain: 4.0e-6    # k_rep for the links (joint torque)
     obstacle_margin: 0.06              # link radius [m]
     max_obstacle_torque: 5.0           # per-joint clamp [Nm]
+    obstacle_ee_repulsion_gain: 7.0e-7 # k_rep for the tool (acceleration)
+    max_obstacle_acceleration: 30.0    # tool repulsion clamp [m/s^2]

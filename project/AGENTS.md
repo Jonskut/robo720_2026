@@ -163,23 +163,41 @@ Progress report (2026-12-03, obstacle avoidance step 1)
   pose infeasible. The current box only threatens the links; it never blocks the
   end-effector's path.
 
-Next steps for obstacle avoidance
+Progress report (2026-12-03, obstacle avoidance step 2: conveyor scenario)
 
-1. Make the box block the approach path, so the arm must deviate around it. The
-   end effector must then avoid it too: add the ex6 field (or the ex6
-   pf_velocity idea) to the visual-servo target, deflecting the slew-limited
-   target around the inflated box, instead of relying on joint torques fighting
-   the stiff task controller.
-2. That needs a start pose on the far side of the box (e.g. joint1 rotated) from
-   which the head is still visible. The box will occlude the marker during part
-   of the approach (the camera sits at about the end-effector's height), so the
-   approach must ride through occlusion on the last measured marker pose. Check
-   the 6 s stale timeout and the SEARCHING hold behaviour.
-3. Optionally make the obstacle really move: a larger conveyor amplitude, or the
-   box on its own carriage, so that it sweeps through the arm's workspace.
-4. Tidy-ups: the box size is duplicated between the SDF and
-   `scene_tf_bridge.py`; the head's RViz marker uses 0.15 m instead of its 0.4 m
-   diameter; the tool starts about 7 cm from the inflated box (3-4 Nm of
-   repulsion at activation); the ArUco preview window crashed once with an X11
-   MIT-SHM error (consider `show_image: false` in the launch).
+- Scene: the head and the box now ride one after the other along the conveyor
+  (+y). The box (0.10 x 0.10 x 0.52 m, top z 1.35 m, turned 45 degrees, 3 cm off
+  the head's centre line) leads the head by 0.45 m. The belt is 0.34 m wide and
+  2.4 m long; `belt_slider` travels 0 to 1.2 m. The arm starts at the hover spot
+  (flange at (0.72, 0, 1.38) m, `config/initial_positions.yaml`). Without
+  avoidance the box would hit the tool.
+- `conveyor_driver.py`: waits until `direct_force_controller` is active, then
+  moves the belt at 0.05 m/s. It stops once the box is 0.35 m past the hover spot
+  (box pose from `/markers`) and the tag is detected and reachable (the hover
+  point above the measured marker, via TF from the camera frame, lies 0.30-0.80 m
+  from the base axis). It then latches `/conveyor/stopped` (std_msgs/Bool,
+  transient local). It runs on wall time, because nothing publishes `/clock`.
+- Controller: `wait_for_conveyor` (true) gates SEARCHING -> APPROACHING on
+  `/conveyor/stopped`. While SEARCHING, the arm holds the goal pose (the pose at
+  activation) instead of its current pose, so it stays stiff and returns after
+  being pushed. The tool segment, plus the wrist camera point, now gets the ex6
+  field as a task-space acceleration (`obstacle_ee_repulsion_gain` 7e-7,
+  `max_obstacle_acceleration` 30 m/s^2) added to the tracking law, so it acts
+  against Kp directly. Link repulsion stays in the null space.
+- Launch: the ArUco preview window is off (`show_image: false`).
+- Result: with avoidance on, the tool steps about 0.21 m aside diagonally around
+  the box, keeping at least 3.7 cm from the inflated box (about 10 cm from the box
+  surface), then returns. The belt stops at 0.81 m and the arm pats repeatedly
+  (peaks 9.54-9.55 N, no aborts). With avoidance off, the box hits the tool
+  (15.6 N, the pat aborts) and the belt stalls against the arm.
+- Why the box is turned: a flat face approaching the tool head-on gives a
+  repulsion along the travel direction only, so the field drags the tool along
+  in front of the box. The slanted faces of the turned box push it sideways.
 
+Next steps
+
+1. Optionally several heads/boxes in sequence: restart the belt after a pat
+   cycle (e.g. a "done" topic from the controller) and re-arm the stop logic.
+2. Tidy-ups: the box size is duplicated between the SDF and
+   `scene_tf_bridge.py`; `marker_offset_y/z` are duplicated between
+   `controllers.yaml` and `conveyor_driver.py`'s defaults.

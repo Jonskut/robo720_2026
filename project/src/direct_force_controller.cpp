@@ -143,7 +143,8 @@ controller_interface::return_type DirectForceController::update(
 
             h_d_.setZero();
 
-            if (pat_phase_ == PatPhase::SEARCHING && marker_fresh) {
+            const bool conveyor_ready = !wait_for_conveyor_ || conveyor_stopped_.load();
+            if (pat_phase_ == PatPhase::SEARCHING && marker_fresh && conveyor_ready) {
                 pat_phase_ = PatPhase::APPROACHING;
                 pat_phase_start_ = elapsed_time_;
                 pat_settled_time_ = 0.0;
@@ -263,11 +264,16 @@ controller_interface::return_type DirectForceController::update(
             }
             pat_current_offset_ = target_offset;
         }
-        const bool hold_current_pose = !marker_fresh &&
-            (!patting_enabled_ || pat_phase_ == PatPhase::SEARCHING ||
-             pat_phase_ == PatPhase::ABORTED);
-        const KDL::Vector desired_position = hold_current_pose ?
-            x_kdl_.p : last_marker_pose_.p + KDL::Vector(0.0, marker_offset_y_, target_offset);
+        // While searching (the conveyor is still moving), the arm holds the search
+        // pose (the goal pose, by default the pose at activation) instead of chasing
+        // the moving marker. Holding a fixed point keeps it stiff, so after the
+        // obstacle field pushes it aside it returns to the same spot.
+        const bool at_search_pose = patting_enabled_ && pat_phase_ == PatPhase::SEARCHING;
+        const bool hold_current_pose = !at_search_pose && !marker_fresh &&
+            (!patting_enabled_ || pat_phase_ == PatPhase::ABORTED);
+        const KDL::Vector desired_position = at_search_pose ? xd_kdl_.p :
+            hold_current_pose ? x_kdl_.p :
+            last_marker_pose_.p + KDL::Vector(0.0, marker_offset_y_, target_offset);
         if (!visual_servo_target_initialized_) {
             visual_servo_target_position_ = x_kdl_.p;
             visual_servo_target_initialized_ = true;
@@ -451,6 +457,22 @@ controller_interface::return_type DirectForceController::update(
     // stiffness, so obstacle repulsion shifts the elbow instead of making it drift.
     tau_null_ = N * (null_space_stiffness_ * (q_posture_ - q_) - null_space_damping_ * q_dot_);
 
+    // ex6 potential field. The tool's repulsion is a task-space acceleration added
+    // to the tracking law, so it acts against the task stiffness Kp directly: the
+    // tool steps aside until the field balances the pull back to the target.
+    // Link repulsion goes through the dynamically consistent null space
+    // (N = I - J^T J_bar^T, so J_bar^T N = 0): the elbow moves clear of the box
+    // without disturbing the end-effector task.
+    Vector7d link_torque = Vector7d::Zero();
+    Vector6d obstacle_acceleration = Vector6d::Zero();
+    if (obstacle_avoidance_enabled_) {
+        Eigen::Vector3d ee_acceleration;
+        if (!compute_obstacle_repulsion(link_torque, ee_acceleration)) {
+            return controller_interface::return_type::ERROR;
+        }
+        obstacle_acceleration.head<3>() = ee_acceleration;
+    }
+
     // Task-space inverse dynamics (zero desired acceleration)
     x_dot_ = J_ * q_dot_;
     x_dot_tilde_ = -x_dot_;
@@ -458,33 +480,29 @@ controller_interface::return_type DirectForceController::update(
     u_ = J_pinv_ * Md_.inverse() *
         (Kd_ * x_dot_tilde_
         + Kp_ * x_tilde_
+        + Md_ * obstacle_acceleration
         - Md_ * (J_dot_ * q_dot_));
 
     tau_pos_ = M_ * u_ + C_ + G_;
 
     tau_ = tau_pos_ + tau_null_;
     if (obstacle_avoidance_enabled_) {
-        // ex6 potential field. Link repulsion goes through the dynamically consistent
-        // null space (N = I - J^T J_bar^T, so J_bar^T N = 0): the elbow moves clear of
-        // the box without disturbing the end-effector task. Repulsion on the
-        // end-effector segment is applied directly so the tool itself is pushed away.
-        Vector7d link_torque;
-        Vector7d ee_torque;
-        if (!compute_obstacle_repulsion(link_torque, ee_torque)) {
-            return controller_interface::return_type::ERROR;
-        }
-        const Vector7d obstacle_torque = N * link_torque + ee_torque;
-        tau_ += obstacle_torque;
-        if (obstacle_torque.norm() > 0.05 && elapsed_time_ - obstacle_log_time_ >= 1.0) {
+        const Vector7d link_obstacle_torque = N * link_torque;
+        tau_ += link_obstacle_torque;
+        if ((link_obstacle_torque.norm() > 0.05 || obstacle_acceleration.norm() > 0.05) &&
+            elapsed_time_ - obstacle_log_time_ >= 0.5) {
             obstacle_log_time_ = elapsed_time_;
             RCLCPP_INFO(
                 get_node()->get_logger(),
-                "Obstacle avoidance active (%s): clearance %.3f m at %s, "
-                "repulsion torque %.2f Nm, q [%.2f %.2f %.2f %.2f %.2f %.2f %.2f]",
+                "Obstacle avoidance active (%s): clearance %.3f m at %s, tool push "
+                "[%.2f %.2f %.2f] m/s^2, link torque %.2f Nm, EE [%.3f %.3f %.3f] m, "
+                "EE offset from target %.3f m",
                 phase_name(pat_phase_), obstacle_min_distance_,
                 chain_.getSegment(obstacle_min_segment_).getName().c_str(),
-                obstacle_torque.norm(),
-                q_(0), q_(1), q_(2), q_(3), q_(4), q_(5), q_(6));
+                obstacle_acceleration(0), obstacle_acceleration(1), obstacle_acceleration(2),
+                link_obstacle_torque.norm(),
+                x_kdl_.p.x(), x_kdl_.p.y(), x_kdl_.p.z(),
+                x_tilde_.head<3>().norm());
         }
     }
 
@@ -567,6 +585,11 @@ CallbackReturn DirectForceController::on_init() {
             auto_declare<double>("obstacle_repulsion_gain", obstacle_repulsion_gain_);
         obstacle_margin_ = auto_declare<double>("obstacle_margin", obstacle_margin_);
         max_obstacle_torque_ = auto_declare<double>("max_obstacle_torque", 10.0);
+        obstacle_ee_repulsion_gain_ =
+            auto_declare<double>("obstacle_ee_repulsion_gain", obstacle_ee_repulsion_gain_);
+        max_obstacle_acceleration_ =
+            auto_declare<double>("max_obstacle_acceleration", max_obstacle_acceleration_);
+        wait_for_conveyor_ = auto_declare<bool>("wait_for_conveyor", wait_for_conveyor_);
         null_space_stiffness_ =
             auto_declare<double>("null_space_stiffness", null_space_stiffness_);
         null_space_damping_ = auto_declare<double>("null_space_damping", null_space_damping_);
@@ -586,7 +609,9 @@ CallbackReturn DirectForceController::on_init() {
             obstacle_influence_distance_ <= 0.0 ||
             !std::isfinite(obstacle_repulsion_gain_) || obstacle_repulsion_gain_ < 0.0 ||
             !std::isfinite(obstacle_margin_) || obstacle_margin_ < 0.0 ||
-            !std::isfinite(max_obstacle_torque_) || max_obstacle_torque_ <= 0.0) {
+            !std::isfinite(max_obstacle_torque_) || max_obstacle_torque_ <= 0.0 ||
+            !std::isfinite(obstacle_ee_repulsion_gain_) || obstacle_ee_repulsion_gain_ < 0.0 ||
+            !std::isfinite(max_obstacle_acceleration_) || max_obstacle_acceleration_ <= 0.0) {
             RCLCPP_ERROR(get_node()->get_logger(), "Invalid visual servo or obstacle parameters");
             return CallbackReturn::ERROR;
         }
@@ -688,6 +713,21 @@ CallbackReturn DirectForceController::on_configure(
             std::bind(
                 &DirectForceController::obstacle_marker_callback,
                 this, std::placeholders::_1));
+    }
+
+    conveyor_stopped_.store(false);
+    if (wait_for_conveyor_) {
+        // Latched by conveyor_driver.py once the box is past and the tag is reachable
+        conveyor_stopped_subscriber_ = get_node()->create_subscription<std_msgs::msg::Bool>(
+            "/conveyor/stopped", rclcpp::QoS(1).reliable().transient_local(),
+            [this](const std::shared_ptr<std_msgs::msg::Bool> msg) {
+                if (msg->data && !conveyor_stopped_.exchange(true)) {
+                    RCLCPP_INFO(get_node()->get_logger(),
+                                "Conveyor stopped; the pat cycle may start");
+                } else if (!msg->data) {
+                    conveyor_stopped_.store(false);
+                }
+            });
     }
 
     // Create a subscription for the joint command
@@ -964,7 +1004,7 @@ void DirectForceController::obstacle_marker_callback(
 }
 
 bool DirectForceController::compute_obstacle_repulsion(
-    Vector7d& link_torque, Vector7d& ee_torque) {
+    Vector7d& link_torque, Eigen::Vector3d& ee_acceleration) {
     // Potential field from the ex6 solution (PFEffortController), applied to box
     // obstacles. For a point p on the arm with squared distance D to the box surface
     // (box inflated by obstacle_margin_ to account for link thickness):
@@ -972,8 +1012,10 @@ bool DirectForceController::compute_obstacle_repulsion(
     // where d is the vector from the closest box point to p and J_p is the point's
     // translational Jacobian. Each segment is sampled along its length and the closest
     // sample is used, so the forearm is covered and not only the joint origins.
+    // For the end-effector segment (tool and wrist camera) the same field, with its
+    // own gain, is returned as a task-space acceleration a = K * 2 d instead.
     link_torque.setZero();
-    ee_torque.setZero();
+    ee_acceleration.setZero();
     obstacle_min_distance_ = std::numeric_limits<double>::infinity();
     const auto* obstacle_buffer = rt_obstacles_.readFromRT();
     if (obstacle_buffer == nullptr || !*obstacle_buffer) {
@@ -983,6 +1025,17 @@ bool DirectForceController::compute_obstacle_repulsion(
     const double Q2 = obstacle_influence_distance_ * obstacle_influence_distance_;
     constexpr double kMinSquaredDistance = 1e-4;  // 1 cm: bounds K inside the margin
     const unsigned int num_segments = chain_.getNrOfSegments();
+
+    // The wrist camera sticks out beside the tool; treat it as part of the tool
+    bool has_camera_point = false;
+    KDL::Frame camera_pose;
+    if (camera_solver_) {
+        if (camera_solver_->computeFK(q_kdl_, camera_pose) < 0) {
+            RCLCPP_ERROR(get_node()->get_logger(), "Failed obstacle-avoidance camera FK");
+            return false;
+        }
+        has_camera_point = true;
+    }
 
     for (const auto& obstacle : **obstacle_buffer) {
         const KDL::Rotation world_to_obstacle = obstacle.orientation.Inverse();
@@ -1016,9 +1069,11 @@ bool DirectForceController::compute_obstacle_repulsion(
             double closest_D = std::numeric_limits<double>::infinity();
             KDL::Vector closest_point;
             KDL::Vector closest_d;  // world-frame vector from box surface to the point
-            for (int sample = 0; sample <= 8; ++sample) {
+            const int num_samples = is_ee_segment && has_camera_point ? 10 : 9;
+            for (int sample = 0; sample < num_samples; ++sample) {
                 const double t = static_cast<double>(sample) / 8.0;
-                const KDL::Vector point = segment_start + (segment_end - segment_start) * t;
+                const KDL::Vector point = sample == 9 ? camera_pose.p :
+                    segment_start + (segment_end - segment_start) * t;
                 const KDL::Vector point_local = world_to_obstacle * (point - obstacle.center);
                 const KDL::Vector nearest_local(
                     std::clamp(point_local.x(), -half_size.x(), half_size.x()),
@@ -1060,6 +1115,13 @@ bool DirectForceController::compute_obstacle_repulsion(
                 continue;
             }
             const double D = std::max(closest_D, kMinSquaredDistance);
+            const Eigen::Vector3d gradient(
+                2.0 * closest_d.x(), 2.0 * closest_d.y(), 2.0 * closest_d.z());
+            if (is_ee_segment) {
+                ee_acceleration +=
+                    obstacle_ee_repulsion_gain_ * (1.0 / D - 1.0 / Q2) / (D * D) * gradient;
+                continue;
+            }
             const double K = obstacle_repulsion_gain_ * (1.0 / D - 1.0 / Q2) / (D * D);
 
             KDL::Jacobian jacobian(NUM_JOINTS);
@@ -1075,23 +1137,18 @@ bool DirectForceController::compute_obstacle_repulsion(
                 -offset.y(), offset.x(), 0.0;
             const Eigen::Matrix<double, 3, NUM_JOINTS> point_jacobian =
                 jacobian.data.topRows(3) - offset_skew * jacobian.data.bottomRows(3);
-            const Eigen::Vector3d gradient(
-                2.0 * closest_d.x(), 2.0 * closest_d.y(), 2.0 * closest_d.z());
 
-            const Vector7d torque = K * point_jacobian.transpose() * gradient;
-            if (is_ee_segment) {
-                ee_torque += torque;
-            } else {
-                link_torque += torque;
-            }
+            link_torque += K * point_jacobian.transpose() * gradient;
         }
     }
 
     for (std::size_t joint = 0; joint < NUM_JOINTS; ++joint) {
         link_torque(joint) =
             std::clamp(link_torque(joint), -max_obstacle_torque_, max_obstacle_torque_);
-        ee_torque(joint) =
-            std::clamp(ee_torque(joint), -max_obstacle_torque_, max_obstacle_torque_);
+    }
+    const double acceleration_norm = ee_acceleration.norm();
+    if (acceleration_norm > max_obstacle_acceleration_) {
+        ee_acceleration *= max_obstacle_acceleration_ / acceleration_norm;
     }
     return true;
 }

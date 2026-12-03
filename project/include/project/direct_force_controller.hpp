@@ -16,6 +16,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <realtime_tools/realtime_buffer.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <urdf/model.h>
 #include <visualization_msgs/msg/marker_array.hpp>
@@ -65,6 +66,7 @@ class DirectForceController : public controller_interface::ControllerInterface {
         rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr force_torque_subscriber_;
         rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr marker_pose_subscriber_;
         rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr obstacle_marker_subscriber_;
+        rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr conveyor_stopped_subscriber_;
         
         // Buffer for RT update() loop (store a shared_ptr instead of the message itself -> less copying)
         realtime_tools::RealtimeBuffer<std::shared_ptr<KDL::Frame>> rt_goal_pose_buffer_;
@@ -154,6 +156,9 @@ class DirectForceController : public controller_interface::ControllerInterface {
         // For writing the parameter on non-RT thread and reading it in RT update() loop
         std::atomic<bool> use_force_measurement_{true};
         std::atomic<bool> marker_detected_{false};
+        // The pat cycle starts only after the conveyor has stopped (/conveyor/stopped)
+        bool wait_for_conveyor_{true};
+        std::atomic<bool> conveyor_stopped_{false};
         std::atomic<std::uint64_t> marker_pose_generation_{0};
         std::uint64_t marker_processed_generation_{0};
         rclcpp::Node::OnSetParametersCallbackHandle::SharedPtr parameter_callback_handle_;
@@ -177,6 +182,8 @@ class DirectForceController : public controller_interface::ControllerInterface {
         double obstacle_repulsion_gain_{1e-5};      // k_rep
         double obstacle_margin_{0.06};              // link radius added to the box [m]
         double max_obstacle_torque_{10.0};          // per-joint clamp [Nm]
+        double obstacle_ee_repulsion_gain_{7e-7};   // k_rep for the tool (task space)
+        double max_obstacle_acceleration_{30.0};    // tool repulsion clamp [m/s^2]
         double obstacle_min_distance_{std::numeric_limits<double>::infinity()};
         unsigned int obstacle_min_segment_{0};  // chain segment closest to the obstacle
         double obstacle_log_time_{0.0};
@@ -205,7 +212,7 @@ class DirectForceController : public controller_interface::ControllerInterface {
             const std::shared_ptr<visualization_msgs::msg::MarkerArray> msg);
         // Repulsion torques on the arm links (applied through the null space) and on the
         // end-effector segment (applied directly). Returns false on a kinematics failure.
-        bool compute_obstacle_repulsion(Vector7d& link_torque, Vector7d& ee_torque);
+        bool compute_obstacle_repulsion(Vector7d& link_torque, Eigen::Vector3d& ee_acceleration);
 
         // Read joint states from the hardware state interface
         void updateJointStates();

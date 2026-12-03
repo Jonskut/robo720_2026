@@ -1,8 +1,9 @@
 # Compliant Head-Patting Arm
 
 The project combines the FR3 and wrist camera with an ArUco-marked head and a
-red obstacle box, both riding a moving conveyor. The arm pats the head while an
-ex6-style potential field keeps its links clear of the box. The
+red obstacle box, both riding a conveyor. The box passes through the spot where
+the arm hovers, and an ex6-style potential field moves the arm around it. The
+conveyor then stops with the head under the arm, and the arm pats the head. The
 `DirectForceController` is the only arm command controller.
 
 Build and launch from the ROS workspace root (`~/ros2_ws`), not from
@@ -23,9 +24,10 @@ camera mount, field-of-view and resolution arguments, so `franka_description`
 stays identical to the course solution. All gains, force targets and pat
 timings are parameters in `config/controllers.yaml`.
 
-The controller holds the configured observation pose until it detects marker
-ID 0, then tracks 0.40 m above the measured marker pose, matching the exercise 5
-visual-servo clearance. The single head is centered on the conveyor. The project
+The arm starts at the hover spot above the conveyor (flange at (0.72, 0, 1.38)
+m, `config/initial_positions.yaml`) and holds it while the conveyor runs. Once
+the conveyor has stopped and marker ID 0 is detected, the arm tracks 0.40 m
+above the measured marker pose, matching the exercise 5 visual-servo clearance. The project
 camera uses a 120-degree horizontal field of view at 960x720 resolution and a
 0.12 m lateral wrist mount offset to clear the force sensor. The wider view
 keeps the marker in frame as the wrist approaches. The detector uses the
@@ -56,18 +58,32 @@ singular configurations and a posture spring (`null_space_stiffness`) toward
 the joint configuration at activation. Commanded joint torques are capped at
 the FR3 effort limits. The force-based reference offset is bounded.
 
-The conveyor oscillates over a 0.02 m amplitude with a 60-second period to keep
-the centered target movement small and slow. The belt is 0.57 m wide, reaching
-toward the robot. The obstacle box (0.12 x 0.16 x 0.47 m, top at z 1.30 m) rides
-on the belt between the robot and the head, beside the forearm's path. Without
-avoidance, the forearm passes within the 6 cm link margin of the box while patting.
+The scenario, run by `scripts/conveyor_driver.py`:
+
+1. The driver waits until `direct_force_controller` is active, then moves the
+   belt along +y at 0.05 m/s.
+2. The obstacle box (0.10 x 0.10 x 0.52 m, top at z 1.35 m, turned 45 degrees)
+   leads the head by 0.45 m and passes through the hover spot. Its top is above
+   the tool tip, so without avoidance it hits the tool. With avoidance, the tool
+   steps about 0.2 m aside around the box and returns.
+3. The belt stops once the box is 0.35 m past the hover spot and the tag is
+   detected and reachable: the hover point above the measured marker (TF from
+   the camera frame) lies 0.30-0.80 m from the robot's base axis. The driver
+   then latches `/conveyor/stopped` true.
+4. The controller (with `wait_for_conveyor: true`) starts the pat cycle only
+   after that signal.
 
 Obstacle avoidance uses the ex6 solution's potential field. For each arm link,
 sampled along its length, with D the squared distance to the box inflated by
 `obstacle_margin`: K = k_rep (1/D - 1/Q^2) / D^2, and the torque is
 K J_p^T 2d for D < Q^2. Repulsion on the arm links is projected into the
 dynamically consistent null space, so the elbow moves aside without disturbing
-the pat. Repulsion on the tool segment is applied directly. `scene_tf_bridge.py`
+the pat. The tool segment and the wrist camera get the same field, with
+`obstacle_ee_repulsion_gain`, as a task-space acceleration K 2d added to the
+tracking law. The tool then settles where the field balances the task stiffness.
+While searching, the arm holds its start pose, so it returns there once the box
+has passed. The box is turned so that its slanted faces push the tool sideways;
+a flat face approaching head-on would only push the tool along in front of it. `scene_tf_bridge.py`
 publishes the box from Gazebo's pose stream as a `/markers` cube (namespace
 `project_scene`, id 2), which the controller reads.
 

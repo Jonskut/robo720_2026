@@ -55,7 +55,7 @@ def _compose(left, right):
 # Obstacle box on the belt; keep in sync with obstacle_link in world/project_world.sdf.
 # DirectForceController reads it from /markers (ns "project_scene", CUBE, id 2).
 OBSTACLE_MARKER_ID = 2
-OBSTACLE_SIZE = (0.12, 0.16, 0.47)
+OBSTACLE_SIZE = (0.10, 0.10, 0.52)
 
 
 class SceneTfBridge(Node):
@@ -102,7 +102,7 @@ class SceneTfBridge(Node):
                     0,
                     Marker.CYLINDER,
                     head_pose,
-                    (0.15, 0.15, 0.14),
+                    (0.4, 0.4, 0.14),
                     (0.72, 0.48, 0.34),
                 ),
                 self._marker(

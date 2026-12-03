@@ -67,18 +67,18 @@
           </inertia>
         </inertial>
         <visual name="support_left">
-          <pose>-0.38 0 -0.08 0 0 0</pose>
+          <pose>-0.19 0.25 -0.08 0 0 0</pose>
           <geometry>
             <box>
-              <size>0.04 1.8 0.16</size>
+              <size>0.04 3.3 0.16</size>
             </box>
           </geometry>
         </visual>
         <visual name="support_right">
-          <pose>0.15 0 -0.08 0 0 0</pose>
+          <pose>0.19 0.25 -0.08 0 0 0</pose>
           <geometry>
             <box>
-              <size>0.04 1.8 0.16</size>
+              <size>0.04 3.3 0.16</size>
             </box>
           </geometry>
         </visual>
@@ -96,18 +96,18 @@
           </inertia>
         </inertial>
         <collision name="belt_collision">
-          <pose>-0.115 0 0 0 0 0</pose>
+          <pose>0 -0.2 0 0 0 0</pose>
           <geometry>
             <box>
-              <size>0.57 1.8 0.06</size>
+              <size>0.34 2.4 0.06</size>
             </box>
           </geometry>
         </collision>
         <visual name="belt_visual">
-          <pose>-0.115 0 0 0 0 0</pose>
+          <pose>0 -0.2 0 0 0 0</pose>
           <geometry>
             <box>
-              <size>0.57 1.8 0.06</size>
+              <size>0.34 2.4 0.06</size>
             </box>
           </geometry>
           <material>
@@ -116,26 +116,26 @@
           </material>
         </visual>
         <visual name="roller_left">
-          <pose>-0.115 -0.87 0 0 1.5708 0</pose>
+          <pose>0 -1.4 0 0 1.5708 0</pose>
           <geometry>
             <cylinder>
               <radius>0.04</radius>
-              <length>0.57</length>
+              <length>0.34</length>
             </cylinder>
           </geometry>
         </visual>
         <visual name="roller_right">
-          <pose>-0.115 0.87 0 0 1.5708 0</pose>
+          <pose>0 1.0 0 0 1.5708 0</pose>
           <geometry>
             <cylinder>
               <radius>0.04</radius>
-              <length>0.57</length>
+              <length>0.34</length>
             </cylinder>
           </geometry>
         </visual>
       </link>
       <link name="head_0_link">
-        <pose relative_to="belt_link">0 0 0.11 0 0 0</pose>
+        <pose relative_to="belt_link">0 -0.90 0.11 0 0 0</pose>
         <inertial>
           <mass>0.3</mass>
           <inertia>
@@ -198,33 +198,33 @@
           </material>
         </visual>
       </link>
-      <!-- Obstacle box riding on the belt between the robot and the head, offset
-           to the side of the forearm. Its top (z 1.30 m) is level with the forearm
-           when the arm descends to pat; the potential field keeps the links clear.
-           (Directly under the forearm the pat pose itself would collide, and the
-           FR3's elbow self-motion cannot clear it.)
+      <!-- Obstacle box riding on the belt 0.45 m ahead of the head (+y is the travel
+           direction). It is turned 45 degrees and 3 cm off the head's centre line,
+           and its top (z 1.35 m) is above the tool tip at the hover spot, so without
+           avoidance it would hit the tool. Its slanted faces let the ex6 potential
+           field push the tool sideways around it.
            Keep the size in sync with OBSTACLE_SIZE in scripts/scene_tf_bridge.py. -->
       <link name="obstacle_link">
-        <pose relative_to="belt_link">-0.30 -0.15 0.265 0 0 0</pose>
+        <pose relative_to="belt_link">0.03 -0.45 0.29 0 0 0.7854</pose>
         <inertial>
           <mass>1.0</mass>
           <inertia>
-            <ixx>0.022</ixx>
-            <iyy>0.018</iyy>
-            <izz>0.006</izz>
+            <ixx>0.0234</ixx>
+            <iyy>0.0234</iyy>
+            <izz>0.0017</izz>
           </inertia>
         </inertial>
         <collision name="obstacle_collision">
           <geometry>
             <box>
-              <size>0.12 0.16 0.47</size>
+              <size>0.10 0.10 0.52</size>
             </box>
           </geometry>
         </collision>
         <visual name="obstacle_visual">
           <geometry>
             <box>
-              <size>0.12 0.16 0.47</size>
+              <size>0.10 0.10 0.52</size>
             </box>
           </geometry>
           <material>
@@ -247,10 +247,10 @@
         <axis>
           <xyz>0 1 0</xyz>
           <limit>
-            <lower>-0.03</lower>
-            <upper>0.03</upper>
+            <lower>-0.05</lower>
+            <upper>1.2</upper>
             <effort>1000</effort>
-            <velocity>0.02</velocity>
+            <velocity>0.2</velocity>
           </limit>
           <dynamics>
             <damping>10</damping>

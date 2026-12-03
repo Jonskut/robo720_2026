@@ -12,6 +12,12 @@ avoidance demonstration). The belt stops once both hold:
 Then ``/conveyor/stopped`` (latched) turns true and DirectForceController starts
 the pat cycle. The belt starts once the controller is active, so the arm is in
 control before the box arrives.
+
+After ``pats_per_cycle`` pats the controller returns to its start pose and bumps
+``/direct_force_controller/cycles_completed``. The driver then clears
+``/conveyor/stopped``, rewinds the belt to its start at ``rewind_speed`` (the box
+passes under the arm again, the other way), waits ``start_delay`` and runs the
+scenario again.
 """
 
 import math
@@ -22,7 +28,7 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
-from std_msgs.msg import Bool, Float64, Float64MultiArray
+from std_msgs.msg import Bool, Float64, Float64MultiArray, Int32
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import MarkerArray
 
@@ -49,6 +55,7 @@ class ConveyorDriver(Node):
     def __init__(self):
         super().__init__("conveyor_driver")
         self.speed = self.declare_parameter("speed", 0.05).value  # m/s
+        self.rewind_speed = self.declare_parameter("rewind_speed", 0.10).value  # m/s
         self.max_travel = self.declare_parameter("max_travel", 1.15).value  # m
         self.start_delay = self.declare_parameter("start_delay", 3.0).value  # s
         self.box_clearance = self.declare_parameter("box_clearance", 0.35).value  # m
@@ -73,6 +80,8 @@ class ConveyorDriver(Node):
         )
         self.stopped_pub = self.create_publisher(Bool, "/conveyor/stopped", latched)
         self.create_subscription(MarkerArray, "/markers", self.on_markers, 10)
+        self.create_subscription(
+            Int32, f"/{self.controller}/cycles_completed", self.on_cycle_completed, latched)
         self.create_subscription(Float64MultiArray, "/marker_pose", self.on_marker_pose, 10)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -89,6 +98,8 @@ class ConveyorDriver(Node):
         self.last_time = None
         self.pending_list = None
         self.last_log = None
+        self.cycles_seen = 0  # cycles_completed already handled
+        self.cycles_completed = 0
 
         self.stopped_pub.publish(Bool(data=False))
         self.timer = self.create_timer(0.02, self.step)
@@ -97,6 +108,9 @@ class ConveyorDriver(Node):
         for marker in msg.markers:
             if marker.ns == "project_scene" and marker.id == OBSTACLE_MARKER_ID:
                 self.box_y = marker.pose.position.y
+
+    def on_cycle_completed(self, msg):
+        self.cycles_completed = msg.data
 
     def on_marker_pose(self, msg):
         if len(msg.data) == 12:
@@ -156,7 +170,9 @@ class ConveyorDriver(Node):
         elif self.state == "settling":
             tip = self.lookup(self.tip_link)
             if (now - self.active_since) >= Duration(seconds=self.start_delay) and tip:
-                self.hover_y = tip.transform.translation.y
+                if self.hover_y is None:
+                    self.hover_y = tip.transform.translation.y
+                self.last_log = None
                 self.state = "moving"
                 self.get_logger().info(
                     f"Belt moving at {self.speed:.3f} m/s; hover spot y {self.hover_y:.3f} m")
@@ -185,6 +201,21 @@ class ConveyorDriver(Node):
                 self.stopped_pub.publish(Bool(data=True))
                 self.get_logger().warn(
                     "Belt reached its travel limit before the tag was reachable; stopping")
+        elif self.state == "stopped":
+            if self.cycles_completed > self.cycles_seen:
+                self.cycles_seen = self.cycles_completed
+                self.state = "rewinding"
+                self.stopped_pub.publish(Bool(data=False))
+                self.get_logger().info(
+                    f"Pat cycle {self.cycles_seen} complete; rewinding the belt from "
+                    f"{self.position:.3f} m at {self.rewind_speed:.3f} m/s")
+        elif self.state == "rewinding":
+            self.position = max(self.position - self.rewind_speed * max(dt, 0.0), 0.0)
+            if self.position <= 0.0:
+                self.active_since = now
+                self.state = "settling"
+                self.get_logger().info(
+                    f"Belt back at its start; restarting in {self.start_delay:.1f} s")
         self.cmd_pub.publish(Float64(data=self.position))
 
 

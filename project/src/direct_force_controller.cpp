@@ -44,6 +44,7 @@ controller_interface::return_type DirectForceController::update(
             case PatPhase::CONTACT: return "contact";
             case PatPhase::RETREATING: return "retreating";
             case PatPhase::ABORTED: return "aborted";
+            case PatPhase::RETURNING: return "returning to the start pose";
         }
         return "unknown";
     };
@@ -214,6 +215,7 @@ controller_interface::return_type DirectForceController::update(
                         elapsed_time_ - pat_phase_start_ >= kContactTimeout) {
                         const bool force_target_reached =
                             pat_contact_force_settled_time_ >= kForceHoldDuration;
+                        ++pat_count_;
                         pat_phase_ = PatPhase::RETREATING;
                         pat_phase_start_ = elapsed_time_;
                         pat_retreat_start_offset_ = pat_contact_offset_;
@@ -250,26 +252,68 @@ controller_interface::return_type DirectForceController::update(
                     target_offset = pat_retreat_start_offset_ +
                         (marker_offset_z_ - pat_retreat_start_offset_) * smooth_progress;
                     if (progress >= 1.0) {
+                        const bool cycle_done = !pat_force_abort_ && pats_per_cycle_ > 0 &&
+                            pat_count_ >= pats_per_cycle_;
                         pat_phase_ = pat_force_abort_ ? PatPhase::ABORTED :
+                            cycle_done ? PatPhase::RETURNING :
                             (marker_fresh ? PatPhase::WAITING : PatPhase::SEARCHING);
                         pat_phase_start_ = elapsed_time_;
-                        RCLCPP_INFO(
-                            get_node()->get_logger(), "Pat cycle: %s",
-                            phase_name(pat_phase_));
+                        if (cycle_done) {
+                            // The belt restarts only after the arm is back; until the
+                            // driver latches /conveyor/stopped again, do not re-approach.
+                            conveyor_stopped_.store(false);
+                            return_settled_time_ = 0.0;
+                            RCLCPP_INFO(
+                                get_node()->get_logger(),
+                                "Pat cycle: %d pats done; returning to the start pose",
+                                pat_count_);
+                            pat_count_ = 0;
+                        } else {
+                            RCLCPP_INFO(
+                                get_node()->get_logger(), "Pat cycle: %s (pat %d of %d)",
+                                phase_name(pat_phase_), pat_count_, pats_per_cycle_);
+                        }
                     }
                     break;
                 }
                 case PatPhase::ABORTED:
                     target_offset = marker_offset_z_;
                     break;
+                case PatPhase::RETURNING:
+                    // Target is the start pose (see at_search_pose below); the obstacle
+                    // field still acts, so the arm goes around the box on the way.
+                    target_offset = marker_offset_z_;
+                    if ((xd_kdl_.p - x_kdl_.p).Norm() < 0.03) {
+                        return_settled_time_ += dt;
+                    } else {
+                        return_settled_time_ = 0.0;
+                    }
+                    if (return_settled_time_ >= 0.5) {
+                        pat_phase_ = PatPhase::SEARCHING;
+                        pat_phase_start_ = elapsed_time_;
+                        ++cycles_completed_;
+                        cycles_completed_pending_ = true;
+                        RCLCPP_INFO(
+                            get_node()->get_logger(),
+                            "Back at the start pose; cycle %d complete, waiting for the "
+                            "conveyor", cycles_completed_);
+                    }
+                    break;
             }
             pat_current_offset_ = target_offset;
+            if (cycles_completed_pending_ && cycles_completed_pub_ &&
+                cycles_completed_pub_->trylock()) {
+                cycles_completed_pub_->msg_.data = cycles_completed_;
+                cycles_completed_pub_->unlockAndPublish();
+                cycles_completed_pending_ = false;
+            }
         }
         // While searching (the conveyor is still moving), the arm holds the search
         // pose (the goal pose, by default the pose at activation) instead of chasing
         // the moving marker. Holding a fixed point keeps it stiff, so after the
         // obstacle field pushes it aside it returns to the same spot.
-        const bool at_search_pose = patting_enabled_ && pat_phase_ == PatPhase::SEARCHING;
+        const bool at_search_pose = patting_enabled_ &&
+            (pat_phase_ == PatPhase::SEARCHING || pat_phase_ == PatPhase::RETURNING);
         const bool hold_current_pose = !at_search_pose && !marker_fresh &&
             (!patting_enabled_ || pat_phase_ == PatPhase::ABORTED);
         const KDL::Vector desired_position = at_search_pose ? xd_kdl_.p :
@@ -572,6 +616,7 @@ CallbackReturn DirectForceController::on_init() {
         pat_contact_force_ = auto_declare<double>("pat_contact_force", 10.0);
         pat_max_force_ = auto_declare<double>("pat_max_force", 12.0);
         pat_abort_samples_ = auto_declare<int>("pat_abort_samples", pat_abort_samples_);
+        pats_per_cycle_ = auto_declare<int>("pats_per_cycle", pats_per_cycle_);
         diagnostics_rate_ = auto_declare<double>("diagnostics_rate", diagnostics_rate_);
         pat_force_tolerance_ = auto_declare<double>("pat_force_tolerance", 1.0);
         pat_force_hold_duration_ = auto_declare<double>("pat_force_hold_duration", 0.5);
@@ -639,7 +684,7 @@ CallbackReturn DirectForceController::on_init() {
             pat_contact_offset_ >= marker_offset_z_ ||
             !std::isfinite(pat_contact_force_) || pat_contact_force_ <= 0.0 ||
             !std::isfinite(pat_max_force_) || pat_max_force_ <= pat_contact_force_ ||
-            pat_abort_samples_ < 1 ||
+            pat_abort_samples_ < 1 || pats_per_cycle_ < 0 ||
             !std::isfinite(diagnostics_rate_) || diagnostics_rate_ < 0.0 ||
             !std::isfinite(obstacle_influence_distance_) ||
             obstacle_influence_distance_ <= 0.0 ||
@@ -770,6 +815,11 @@ CallbackReturn DirectForceController::on_configure(
         make(obstacle_potential_pub_, "obstacle/tool_potential");
         make(obstacle_tool_acceleration_pub_, "obstacle/tool_acceleration");
         make(obstacle_link_torque_pub_, "obstacle/link_torque");
+        // Latched so conveyor_driver.py sees the count even if it subscribes late
+        cycles_completed_pub_ =
+            std::make_unique<realtime_tools::RealtimePublisher<std_msgs::msg::Int32>>(
+                node->create_publisher<std_msgs::msg::Int32>(
+                    "~/cycles_completed", rclcpp::QoS(1).reliable().transient_local()));
     }
 
     conveyor_stopped_.store(false);
@@ -880,6 +930,8 @@ CallbackReturn DirectForceController::on_activate(
         pat_phase_ = PatPhase::SEARCHING;
         pat_force_abort_ = false;
         pat_over_force_samples_ = 0;
+        pat_count_ = 0;
+        return_settled_time_ = 0.0;
         pat_phase_start_ = 0.0;
         pat_settled_time_ = 0.0;
         pat_contact_peak_force_ = 0.0;
@@ -1133,7 +1185,8 @@ void DirectForceController::publish_diagnostics(
     set_point(ee_position_pub_, x_kdl_.p);
     set_point(target_position_pub_, xd_kdl_.p);
     set_vector(admittance_offset_pub_, z_tilde_(0), z_tilde_(1), z_tilde_(2));
-    // 0 searching, 1 approaching, 2 waiting, 3 descending, 4 contact, 5 retreating, 6 aborted
+    // 0 searching, 1 approaching, 2 waiting, 3 descending, 4 contact, 5 retreating,
+    // 6 aborted, 7 returning to the start pose
     set_value(pat_phase_pub_, static_cast<double>(static_cast<int>(pat_phase_)));
     // Clearance to the inflated box (capped so "no obstacle" stays on the plot)
     set_value(obstacle_clearance_pub_, std::min(obstacle_min_distance_, 1.0));

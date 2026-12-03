@@ -225,9 +225,12 @@ Progress report (2026-12-03, force-abort debounce and plotting)
   ignored. During the box pass, clearance went down to 2.5 cm and the tool push
   reached its 30 m/s^2 clamp.
 
-- Gazebo now opens at the RViz viewing angle (`config/gazebo_gui.config`: the
-  stock Fortress GUI config with the camera pose converted from the RViz orbit
-  view). PlotJuggler starts after the controller spawner and streams once
+- Gazebo now opens with its own camera pose: a `<gui>` block in
+  `world/project_world.sdf` holds the stock Fortress GUI plugins with
+  `<camera_pose>` changed. It was first a separate `gui.config`, which is not
+  well-formed XML (no single root element). It was first matched
+  to RViz, then moved left, turned right and zoomed in to look straight at the
+  arm and conveyor. PlotJuggler starts after the controller spawner and streams once
   "Start Streaming?" is answered Yes. PlotJuggler 3.17 cannot skip that prompt;
   `--start_streamer` only preselects the plugin, and without the prompt the
   layout's curves are dropped.
@@ -247,10 +250,21 @@ Progress report (2026-12-03, free obstacle)
 - Not verified: whether DART moves the static box's collision geometry with
   the pose. The avoidance uses the published pose either way.
 
+Progress report (2026-12-03, repeating cycle)
+
+- After `pats_per_cycle` (5) pats, the controller enters RETURNING (phase 7),
+  goes back to the start pose and bumps the latched
+  `/direct_force_controller/cycles_completed`. `conveyor_driver.py` then clears
+  `/conveyor/stopped`, rewinds the belt at `rewind_speed` (0.1 m/s), so the box
+  passes the arm the other way, and reruns the scenario.
+- Builds cleanly. The user ran it and confirmed it works. One run aborted
+  because the free obstacle had been dropped in the arm's way, which is
+  expected: an abort still ends in ABORTED until relaunch.
+
 Next steps
 
-1. Optionally several heads/boxes in sequence: restart the belt after a pat
-   cycle (e.g. a "done" topic from the controller) and re-arm the stop logic.
+1. Optionally let an abort recover (return to the start pose and rerun the
+   belt) instead of staying in ABORTED until relaunch.
 2. Tidy-ups: both box sizes are duplicated between the SDF and
    `scene_tf_bridge.py`; `marker_offset_y/z` are duplicated between
    `controllers.yaml` and `conveyor_driver.py`'s defaults.

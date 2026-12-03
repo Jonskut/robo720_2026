@@ -61,6 +61,7 @@ direct_force_controller:
     pat_retreat_duration: 1.0      # s
     pat_contact_speed: 0.03        # m/s, max compliant z speed while pressing
     pat_target_speed: 0.5          # m/s, target speed limit during the pat stroke
+    pats_per_cycle: 5              # pats, then back to the start pose and the belt reruns (0 = pat forever)
 
     # Diagnostics topics for plotting (/direct_force_controller/force_measured, ...)
     diagnostics_rate: 100.0        # Hz, 0 disables

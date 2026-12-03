@@ -77,6 +77,12 @@ The scenario, run by `scripts/conveyor_driver.py`:
    then latches `/conveyor/stopped` true.
 4. The controller (with `wait_for_conveyor: true`) starts the pat cycle only
    after that signal.
+5. After `pats_per_cycle` (5) pats, the arm returns to its start pose (phase
+   RETURNING), avoiding the box on the way, and publishes
+   `/direct_force_controller/cycles_completed`. The driver then clears
+   `/conveyor/stopped` and rewinds the belt at 0.1 m/s (`rewind_speed`), so the
+   box passes under the arm again. It then reruns from step 1. Set
+   `pats_per_cycle: 0` to pat forever instead.
 
 Obstacle avoidance uses the ex6 solution's potential field. For each arm link,
 sampled along its length, with D the squared distance to the box inflated by
@@ -92,8 +98,8 @@ a flat face approaching head-on would only push the tool along in front of it. `
 publishes the box from Gazebo's pose stream as a `/markers` cube (namespace
 `project_scene`, id 2), which the controller reads.
 
-The Gazebo window opens at the same viewing angle as RViz
-(`config/gazebo_gui.config`, passed with `--gui-config`).
+The Gazebo window opens looking straight at the arm and conveyor
+(`<camera_pose>` in the `<gui>` block of `world/project_world.sdf`).
 
 ## Plotting
 
@@ -110,7 +116,7 @@ leaves the plots empty, because PlotJuggler then drops the layout's curves. The 
 | `admittance_offset` | Vector3Stamped | Compliant reference offset `z_tilde` from the force loop |
 | `pose_error` | TwistStamped | Task-space error (position in m, rotation in rad) |
 | `ee_position`, `target_position` | PointStamped | End effector and visual-servo target |
-| `pat_phase` | Float64 | 0 searching, 1 approaching, 2 waiting, 3 descending, 4 contact, 5 retreating, 6 aborted |
+| `pat_phase` | Float64 | 0 searching, 1 approaching, 2 waiting, 3 descending, 4 contact, 5 retreating, 6 aborted, 7 returning |
 | `obstacle/clearance` | Float64 | Closest arm distance to the inflated box (capped at 1 m) |
 | `obstacle/tool_potential` | Float64 | ex6 tool potential U = k/2 (1/D - 1/Q^2)^2 |
 | `obstacle/tool_acceleration` | Vector3Stamped | Tool push, the gradient of that potential (clamped) |

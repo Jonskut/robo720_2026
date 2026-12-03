@@ -23,6 +23,7 @@
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
+#include <std_msgs/msg/int32.hpp>
 #include <urdf/model.h>
 #include <visualization_msgs/msg/marker_array.hpp>
 
@@ -57,7 +58,8 @@ class DirectForceController : public controller_interface::ControllerInterface {
             DESCENDING,
             CONTACT,
             RETREATING,
-            ABORTED
+            ABORTED,
+            RETURNING  // after pats_per_cycle pats: back to the start pose
         };
 
         struct BoxObstacle {
@@ -83,6 +85,8 @@ class DirectForceController : public controller_interface::ControllerInterface {
         RtPublisher<geometry_msgs::msg::PointStamped> target_position_pub_;
         RtPublisher<geometry_msgs::msg::Vector3Stamped> admittance_offset_pub_;
         RtPublisher<std_msgs::msg::Float64> pat_phase_pub_;
+        // Latched count of finished pat cycles; conveyor_driver.py restarts the belt on it
+        RtPublisher<std_msgs::msg::Int32> cycles_completed_pub_;
         RtPublisher<std_msgs::msg::Float64> obstacle_clearance_pub_;
         RtPublisher<std_msgs::msg::Float64> obstacle_potential_pub_;
         RtPublisher<geometry_msgs::msg::Vector3Stamped> obstacle_tool_acceleration_pub_;
@@ -199,6 +203,11 @@ class DirectForceController : public controller_interface::ControllerInterface {
         double pat_max_force_{12.0};
         int pat_abort_samples_{3};  // consecutive F/T readings above pat_max_force to abort
         int pat_over_force_samples_{0};
+        int pats_per_cycle_{5};          // pats before returning to the start pose, 0 = never
+        int pat_count_{0};               // pats in the current cycle
+        int cycles_completed_{0};
+        bool cycles_completed_pending_{false};  // publish retried until trylock succeeds
+        double return_settled_time_{0.0};
         std::atomic<std::uint64_t> force_torque_generation_{0};
         std::uint64_t force_torque_processed_generation_{0};
         double pat_force_tolerance_{1.0};

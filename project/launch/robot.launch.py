@@ -79,9 +79,6 @@ def generate_launch_description():
     world_file = os.path.join(
         get_package_share_directory("project"), "world", "project_world.sdf"
     )
-    gazebo_gui_config = os.path.join(
-        get_package_share_directory("project"), "config", "gazebo_gui.config"
-    )
     rviz_config = PathJoinSubstitution(
         [FindPackageShare("project"), "config", "config.rviz"]
     )
@@ -135,10 +132,7 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(
             [FindPackageShare("ros_gz_sim"), "/launch/gz_sim.launch.py"]
         ),
-        # gazebo_gui.config starts the 3D view at the same angle as RViz
-        launch_arguments={
-            "gz_args": f" -r -v 1 {world_file} --gui-config {gazebo_gui_config}"
-        }.items(),
+        launch_arguments={"gz_args": f" -r -v 1 {world_file}"}.items(),
     )
     rviz = Node(
         package="rviz2",

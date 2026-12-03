@@ -18,6 +18,12 @@ source install/setup.bash
 ros2 launch project robot.launch.py
 ```
 
+The robot description is the project-local `urdf/project_fr3.urdf.xacro`. It is a
+copy of the course `franka_description/urdf/effort_fr3_arm.urdf.xacro` that adds
+camera mount, field-of-view and resolution arguments, so `franka_description`
+stays identical to the course solution. All gains, force targets and pat
+timings are parameters in `config/controllers.yaml`.
+
 The controller holds the configured observation pose until it detects marker
 ID 0, then tracks 0.40 m above the measured marker pose, matching the exercise 5
 visual-servo clearance. The single head is centered on the conveyor. The project

@@ -25,14 +25,38 @@ direct_force_controller:
       - velocity
     root_link: base
     tip_link: fr3_link8
+
+    # Task-space inverse dynamics (critically damped; stiffer while in contact)
+    task_frequency: 4.0          # rad/s
+    contact_task_frequency: 8.0  # rad/s
+    damping_ratio: 1.0
+
+    # Force admittance (ex7 direct force control)
+    use_force_measurement: true  # can be toggled at runtime with ros2 param set
+    admittance_mass: 2.0
+    admittance_frequency: 3.0    # rad/s
+    admittance_damping_ratio: 0.8
+    selection_matrix: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0]  # force-controlled directions
+    desired_force: [0.0, 0.0, 5.0, 0.0, 0.0, 0.0]     # only used when patting_enabled is false
+
+    # Visual servoing (ex5)
     visual_servo_enabled: true
     camera_link: fr3_camera_link_optical
     marker_offset_z: 0.40
     marker_offset_y: -0.10
+
+    # Patting state machine
     patting_enabled: true
     pat_contact_offset: 0.12
-    pat_contact_force: 10.0
-    pat_max_force: 12.0
+    pat_contact_force: 10.0        # N, held during CONTACT
+    pat_max_force: 12.0            # N, abort threshold
+    pat_force_tolerance: 1.0       # N
+    pat_force_hold_duration: 0.5   # s
+    pat_contact_timeout: 40.0      # s
+    pat_descend_duration: 4.0      # s
+    pat_retreat_duration: 2.0      # s
+
+    # Obstacle avoidance (ex6) -- intentionally disabled until the final step
     obstacle_avoidance_enabled: false
     obstacle_influence_distance: 0.20
     obstacle_repulsion_gain: 10.0

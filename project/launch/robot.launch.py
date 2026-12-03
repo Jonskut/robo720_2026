@@ -34,16 +34,14 @@ def generate_launch_description():
     initial_positions = PathJoinSubstitution(
         [FindPackageShare("project"), "config", "initial_positions.yaml"]
     )
+    # Project-local robot description: the shared franka_description xacro has a
+    # fixed camera, so the project keeps its own copy with camera arguments.
     robot_description = Command(
         [
             PathJoinSubstitution([FindExecutable(name="xacro")]),
             " ",
             PathJoinSubstitution(
-                [
-                    FindPackageShare("franka_description"),
-                    "urdf",
-                    "effort_fr3_arm.urdf.xacro",
-                ]
+                [FindPackageShare("project"), "urdf", "project_fr3.urdf.xacro"]
             ),
             " ",
             "sim_ignition:=true",

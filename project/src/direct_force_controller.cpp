@@ -136,10 +136,10 @@ controller_interface::return_type DirectForceController::update(
         if (patting_enabled_) {
             constexpr double kSettleDuration = 0.25;
             constexpr double kWaitDuration = 0.5;
-            constexpr double kDescendDuration = 4.0;
-            constexpr double kContactTimeout = 40.0;
-            constexpr double kForceHoldDuration = 0.5;
-            constexpr double kRetreatDuration = 2.0;
+            const double kDescendDuration = pat_descend_duration_;
+            const double kContactTimeout = pat_contact_timeout_;
+            const double kForceHoldDuration = pat_force_hold_duration_;
+            const double kRetreatDuration = pat_retreat_duration_;
 
             h_d_.setZero();
 
@@ -294,14 +294,16 @@ controller_interface::return_type DirectForceController::update(
         h_d_.setZero();
     }
 
+    // Task-space gains: critically damped, stiffer during contact
+    const double task_frequency =
+        patting_enabled_ && pat_phase_ == PatPhase::CONTACT ?
+            contact_task_frequency_ : task_frequency_;
+    Kp_ = Md_ * (task_frequency * task_frequency);
+    Kd_ = 2.0 * damping_ratio_ * (Kp_ * Md_).cwiseSqrt();
+
     if (use_force_measurement_.load()) {
         // Read the force measurement
-        if (use_fake_wrench_.load()) {
-            h_e_ = *rt_fake_wrench_.readFromRT()->get();
-        }
-        else {
-            h_e_ = *rt_force_torque_.readFromRT()->get();
-        }
+        h_e_ = *rt_force_torque_.readFromRT()->get();
 
         // Low-pass filter force measurement
         h_e_ = h_e_old_ + 0.8 * (h_e_ - h_e_old_);
@@ -309,32 +311,19 @@ controller_interface::return_type DirectForceController::update(
         const Eigen::Vector3d sensor_force_vector = h_e_.head<3>();
         const double sensor_force = sensor_force_vector.norm();
 
-        // Transform wrench from sensor frame to base frame using the Adjoint
-        KDL::Vector p = x_kdl_.p;
-        Eigen::Matrix<double, 3, 3> p_hat;
-        p_hat << 0, -p.z(), p.y(),
-                p.z(), 0, -p.x(),
-                -p.y(), p.x(), 0;
-        Eigen::Matrix<double, 3, 3> R;
+        // Rotate the wrench from the sensor frame to the base frame, keeping the
+        // end effector as the reference point (as in the ex7 solution)
+        Eigen::Matrix3d R;
         R << x_kdl_.M.data[0], x_kdl_.M.data[1], x_kdl_.M.data[2],
             x_kdl_.M.data[3], x_kdl_.M.data[4], x_kdl_.M.data[5],
             x_kdl_.M.data[6], x_kdl_.M.data[7], x_kdl_.M.data[8];
-        Eigen::Matrix<double, 6, 6> Adj;
-        Adj.block<3,3>(0,0) = R;
-        Adj.block<3,3>(0,3).setZero();
-        Adj.block<3,3>(3,0) = p_hat * R;
-        Adj.block<3,3>(3,3) = R;
-
-        h_e_ = Adj * h_e_;
-        const double task_frequency =
-            patting_enabled_ && pat_phase_ == PatPhase::CONTACT ? 8.0 : wn_;
-        Kp_ = Md_ * (task_frequency * task_frequency);
-        Kd_ = 1.0 * (2.0 * zeta_ * (Kp_ * Md_).cwiseSqrt());
+        h_e_.head<3>() = R * h_e_.head<3>();
+        h_e_.tail<3>() = R * h_e_.tail<3>();
 
         const double measured_force = h_e_.head<3>().norm();
         if (patting_enabled_ && pat_phase_ == PatPhase::CONTACT) {
             pat_contact_peak_force_ = std::max(pat_contact_peak_force_, measured_force);
-            if (std::abs(h_e_(2) - h_d_(2)) <= 1.0) {
+            if (std::abs(h_e_(2) - h_d_(2)) <= pat_force_tolerance_) {
                 pat_contact_force_settled_time_ += dt;
             } else {
                 pat_contact_force_settled_time_ = 0.0;
@@ -466,18 +455,12 @@ controller_interface::return_type DirectForceController::update(
         JointMatrix::Identity() - J_.transpose() * J_bar.transpose();
     tau_null_ = N.transpose() * (-0.75 * q_dot_);
 
-    // Compute torque command
-    /**
-     * TODO: compute tau_pos_ with inverse dynamics controller
-     */
+    // Task-space inverse dynamics (zero desired acceleration)
     x_dot_ = J_ * q_dot_;
     x_dot_tilde_ = -x_dot_;
 
-    solver_->get_damped_pseudo_inverse(J_, J_pinv_);
-
     u_ = J_pinv_ * Md_.inverse() *
-        (Md_ * xd_ddot_
-        + Kd_ * x_dot_tilde_
+        (Kd_ * x_dot_tilde_
         + Kp_ * x_tilde_
         - Md_ * (J_dot_ * q_dot_));
 
@@ -528,6 +511,42 @@ CallbackReturn DirectForceController::on_init() {
         pat_contact_offset_ = auto_declare<double>("pat_contact_offset", 0.12);
         pat_contact_force_ = auto_declare<double>("pat_contact_force", 10.0);
         pat_max_force_ = auto_declare<double>("pat_max_force", 12.0);
+        pat_force_tolerance_ = auto_declare<double>("pat_force_tolerance", 1.0);
+        pat_force_hold_duration_ = auto_declare<double>("pat_force_hold_duration", 0.5);
+        pat_contact_timeout_ = auto_declare<double>("pat_contact_timeout", 40.0);
+        pat_descend_duration_ = auto_declare<double>("pat_descend_duration", 4.0);
+        pat_retreat_duration_ = auto_declare<double>("pat_retreat_duration", 2.0);
+
+        task_frequency_ = auto_declare<double>("task_frequency", task_frequency_);
+        contact_task_frequency_ =
+            auto_declare<double>("contact_task_frequency", contact_task_frequency_);
+        damping_ratio_ = auto_declare<double>("damping_ratio", damping_ratio_);
+        admittance_mass_ = auto_declare<double>("admittance_mass", admittance_mass_);
+        admittance_frequency_ =
+            auto_declare<double>("admittance_frequency", admittance_frequency_);
+        admittance_damping_ratio_ =
+            auto_declare<double>("admittance_damping_ratio", admittance_damping_ratio_);
+        selection_matrix_ =
+            auto_declare<std::vector<double>>("selection_matrix", selection_matrix_);
+        desired_force_ = auto_declare<std::vector<double>>("desired_force", desired_force_);
+        use_force_measurement_.store(auto_declare<bool>("use_force_measurement", true));
+
+        if (selection_matrix_.size() != NUM_TASK || desired_force_.size() != NUM_TASK) {
+            RCLCPP_ERROR(
+                get_node()->get_logger(),
+                "selection_matrix and desired_force must have %zu elements", NUM_TASK);
+            return CallbackReturn::ERROR;
+        }
+        const auto positive = [](double value) { return std::isfinite(value) && value > 0.0; };
+        if (!positive(task_frequency_) || !positive(contact_task_frequency_) ||
+            !positive(damping_ratio_) || !positive(admittance_mass_) ||
+            !positive(admittance_frequency_) || !positive(admittance_damping_ratio_) ||
+            !positive(pat_force_tolerance_) || !positive(pat_force_hold_duration_) ||
+            !positive(pat_contact_timeout_) || !positive(pat_descend_duration_) ||
+            !positive(pat_retreat_duration_)) {
+            RCLCPP_ERROR(get_node()->get_logger(), "Gains and pat timings must be positive");
+            return CallbackReturn::ERROR;
+        }
         obstacle_influence_distance_ =
             auto_declare<double>("obstacle_influence_distance", 0.25);
         obstacle_repulsion_gain_ = auto_declare<double>("obstacle_repulsion_gain", 10.0);
@@ -745,22 +764,26 @@ CallbackReturn DirectForceController::on_activate(
         pat_retreat_start_offset_ = marker_offset_z_;
     }
 
-    Mt_.setIdentity();
-    Mt_ *= 2.0;
-
+    // Force admittance: virtual mass Mt, stiffness KPt, damping KDt
+    Mt_ = admittance_mass_ * Eigen::Matrix<double, 6, 6>::Identity();
     Md_.setIdentity();
-    Md_ *= 1.0;
+    KPt_ = (admittance_frequency_ * admittance_frequency_) *
+        Eigen::Matrix<double, 6, 6>::Identity();
+    KDt_ = 2.0 * admittance_damping_ratio_ * (KPt_ * Mt_).cwiseSqrt();
 
-    KPt_.setIdentity();
-    KPt_ *= (wn_dfc_ * wn_dfc_);   // task-space stiffness (~100 * I)
-
-    KDt_.setIdentity();
-    KDt_ = 2.0 * 0.8 * (KPt_ * Mt_).cwiseSqrt();  // critical damping (~32 * I)
-
+    // Selection matrix picks the force-controlled task directions
     S_.setZero();
-    S_(2,2) = 1.0;
+    for (std::size_t i = 0; i < NUM_TASK; ++i) {
+        S_(i, i) = selection_matrix_[i];
+    }
 
-    h_d_(2) = patting_enabled_ ? 0.0 : 5.0;
+    // Patting sets h_d_ per phase; otherwise hold the configured force
+    h_d_.setZero();
+    if (!patting_enabled_) {
+        for (std::size_t i = 0; i < NUM_TASK; ++i) {
+            h_d_(i) = desired_force_[i];
+        }
+    }
 
     z_tilde_.setZero();
     z_dot_tilde_.setZero();

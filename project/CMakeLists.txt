@@ -48,7 +48,7 @@ install(
 install(DIRECTORY include/ DESTINATION include)
 
 install(
-  DIRECTORY config launch model world
+  DIRECTORY config launch model urdf world
   DESTINATION share/${PROJECT_NAME}
 )
 

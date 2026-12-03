@@ -1,1 +1,0 @@
-/home/student/ros2_ws/src/robo720_2026/project/scripts/pose_estimate.py

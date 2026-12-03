@@ -62,14 +62,12 @@ class DirectForceController : public controller_interface::ControllerInterface {
         // Non-RT (realtime) subscriber
         rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_pose_subscriber_;
         rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr force_torque_subscriber_;
-        rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr fake_wrench_subscriber_;
         rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr marker_pose_subscriber_;
         rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr obstacle_marker_subscriber_;
         
         // Buffer for RT update() loop (store a shared_ptr instead of the message itself -> less copying)
         realtime_tools::RealtimeBuffer<std::shared_ptr<KDL::Frame>> rt_goal_pose_buffer_;
         realtime_tools::RealtimeBuffer<std::shared_ptr<Vector6d>> rt_force_torque_;
-        realtime_tools::RealtimeBuffer<std::shared_ptr<Vector6d>> rt_fake_wrench_;
         realtime_tools::RealtimeBuffer<std::shared_ptr<KDL::Frame>> rt_marker_pose_buffer_;
         realtime_tools::RealtimeBuffer<std::shared_ptr<std::vector<BoxObstacle>>> rt_obstacles_;
 
@@ -134,11 +132,16 @@ class DirectForceController : public controller_interface::ControllerInterface {
         Eigen::Matrix<double,6,6> KDt_;  // task-space damping for the force-error admittance
         Eigen::Matrix<double, 6, 6> S_;
 
-        double wn_dfc_ = 3.0;
-        double wn_ = 4.0;
-        double zeta_ = 1.0;
+        // Gains, read from controllers.yaml in on_init()
+        double task_frequency_{4.0};          // free-motion task-space natural frequency [rad/s]
+        double contact_task_frequency_{8.0};  // task-space natural frequency during CONTACT [rad/s]
+        double damping_ratio_{1.0};           // task-space damping ratio
+        double admittance_mass_{2.0};         // force-admittance virtual mass
+        double admittance_frequency_{3.0};    // force-admittance natural frequency [rad/s]
+        double admittance_damping_ratio_{0.8};
+        std::vector<double> selection_matrix_{0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+        std::vector<double> desired_force_{0.0, 0.0, 5.0, 0.0, 0.0, 0.0};  // used when patting is disabled
 
-        Vector6d xd_ddot_ = Vector6d::Zero();
         Vector6d x_dot_tilde_;
         Vector6d x_dot_;
         Vector6d x_tilde_;
@@ -147,7 +150,6 @@ class DirectForceController : public controller_interface::ControllerInterface {
 
         // For writing the parameter on non-RT thread and reading it in RT update() loop
         std::atomic<bool> use_force_measurement_{true};
-        std::atomic<bool> use_fake_wrench_{false};
         std::atomic<bool> marker_detected_{false};
         std::atomic<std::uint64_t> marker_pose_generation_{0};
         std::uint64_t marker_processed_generation_{0};
@@ -162,6 +164,11 @@ class DirectForceController : public controller_interface::ControllerInterface {
         double pat_contact_offset_{0.12};
         double pat_contact_force_{10.0};
         double pat_max_force_{12.0};
+        double pat_force_tolerance_{1.0};
+        double pat_force_hold_duration_{0.5};
+        double pat_contact_timeout_{40.0};
+        double pat_descend_duration_{4.0};
+        double pat_retreat_duration_{2.0};
         double obstacle_influence_distance_{0.20};
         double obstacle_repulsion_gain_{10.0};
         double max_obstacle_torque_{10.0};
@@ -185,7 +192,6 @@ class DirectForceController : public controller_interface::ControllerInterface {
         // Subscriber callbacks
         void goal_pose_callback(const std::shared_ptr<geometry_msgs::msg::PoseStamped> msg);
         void force_torque_callback(const std::shared_ptr<geometry_msgs::msg::WrenchStamped> msg);
-        void fake_wrench_callback(const std::shared_ptr<geometry_msgs::msg::WrenchStamped> msg);
         void marker_pose_callback(const std::shared_ptr<std_msgs::msg::Float64MultiArray> msg);
         void obstacle_marker_callback(
             const std::shared_ptr<visualization_msgs::msg::MarkerArray> msg);

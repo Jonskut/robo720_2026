@@ -99,7 +99,7 @@ Progress report (2026-12-01)
   instead of deriving tool orientation from the marker frame.
 - Visual target updates are now filtered and slew-limited: base-frame marker
   jumps over 0.08 m are ignored, target speed is capped at 0.15 m/s, and
-  brief occlusion uses the last measured pose; detection older than 5 seconds
+  brief occlusion uses the last measured pose; detection older than 6 seconds
   during a pat phase returns the arm to the last known hover position. Marker
   pose filtering resets after reacquisition.
   The null-space solve is damped near singularities and joint torque commands
@@ -113,3 +113,21 @@ Progress report (2026-12-01)
   that higher force setting has not yet been validated.
 - Do not add another arm command controller. Validate repeatable compliant
   contact before restoring the obstacle as the final feature.
+
+Progress report (2026-12-03)
+
+- The exercises and shared packages (`franka_description`, `franka_kdl`,
+  `goal_publishers`, ...) were replaced with the course solution versions. The
+  solution `franka_description` has a fixed 60-degree, 640x480 camera, so the
+  project now uses its own `urdf/project_fr3.urdf.xacro` with the camera
+  arguments. Do not edit `franka_description` for project needs.
+- `DirectForceController` follows the solution conventions: gains
+  (`task_frequency`, `contact_task_frequency`, `damping_ratio`, `admittance_*`),
+  `selection_matrix`, `desired_force`, pat timings and `use_force_measurement`
+  are YAML parameters, with defaults equal to the previous hard-coded values.
+  The unused fake-wrench path was removed, and the wrench is rotated into the
+  base frame as in the ex7 solution. Task-space gains are now computed even when
+  `use_force_measurement` is false.
+- Smoke test after the update: a full pat cycle completed, holding the 10 N
+  contact target with a 10.19 N peak and no abort. Repeatability over many
+  cycles is still unverified.
